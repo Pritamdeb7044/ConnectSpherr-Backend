@@ -1,55 +1,1062 @@
 const mongoose = require("mongoose");
+
 const UserModel = require("../Models/UserModel");
 const RewardModel = require("../Models/RewardModel");
 const PointTransactionModel = require("../Models/PointTransactionModel");
 const RewardRedemptionModel = require("../Models/RewardRedemptionModel");
 
-async function getAllRewardHandler(req, res) {
+const {
+    sendRewardRedemptionRequestEmail
+} = require("../Services/RewardMailService");
+
+
+// =============================================================
+// CONSTANTS
+// =============================================================
+
+const REWARD_STATUSES = [
+    "active",
+    "inactive",
+    "out_of_stock"
+];
+
+const REDEMPTION_STATUSES = [
+    "pending",
+    "completed",
+    "cancelled"
+];
+
+const TRANSACTION_TYPES = [
+    "earned",
+    "spent"
+];
+
+const OWNER_EMAIL_STATUSES = [
+    "pending",
+    "sent",
+    "failed"
+];
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const REWARD_SELECT =
+    "_id title description pointsRequired voucherValue " +
+    "voucherProvider stock expiryDate status createdAt updatedAt";
+
+const REDEMPTION_SELECT =
+    "_id userId rewardId rewardTitle pointsSpent " +
+    "voucherValue voucherProvider deliveryEmail status " +
+    "redeemedAt completedAt";
+
+
+// =============================================================
+// CUSTOM CONTROLLER ERROR
+// =============================================================
+
+class RewardControllerError extends Error {
+
+    constructor(message, statusCode = 500, code = null) {
+
+        super(message);
+
+        this.name = "RewardControllerError";
+        this.statusCode = statusCode;
+        this.code = code;
+    }
+}
+
+
+// =============================================================
+// HELPER: THROW CONTROLLER ERROR
+// =============================================================
+
+function throwControllerError(message, statusCode = 500, code = null) {
+
+    throw new RewardControllerError(
+        message,
+        statusCode,
+        code
+    );
+}
+
+
+// =============================================================
+// HELPER: OBJECT ID VALIDATION
+// =============================================================
+
+function isValidObjectId(value) {
+
+    if (value instanceof mongoose.Types.ObjectId) {
+        return true;
+    }
+
+    return (
+        typeof value === "string" &&
+        /^[a-fA-F0-9]{24}$/.test(value)
+    );
+}
+
+
+// =============================================================
+// HELPER: NON-EMPTY STRING VALIDATION
+// =============================================================
+
+function isNonEmptyString(value) {
+
+    return (
+        typeof value === "string" &&
+        value.trim().length > 0
+    );
+}
+
+
+// =============================================================
+// HELPER: INTEGER VALIDATION
+// =============================================================
+
+function isValidInteger(value, minimum = 0) {
+
+    return (
+        Number.isSafeInteger(value) &&
+        value >= minimum
+    );
+}
+
+
+// =============================================================
+// HELPER: NUMBER VALIDATION
+// =============================================================
+
+function isValidNumber(value, minimum = 0) {
+
+    return (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= minimum
+    );
+}
+
+
+// =============================================================
+// HELPER: DATE VALIDATION
+// =============================================================
+
+function isValidDate(value) {
+
+    if (
+        value === null ||
+        value === undefined ||
+        value === ""
+    ) {
+        return false;
+    }
+
+    if (
+        !(value instanceof Date) &&
+        typeof value !== "string"
+    ) {
+        return false;
+    }
+
+    return !Number.isNaN(
+        new Date(value).getTime()
+    );
+}
+
+
+// =============================================================
+// HELPER: EMAIL VALIDATION
+// =============================================================
+
+function isValidEmail(value) {
+
+    return (
+        typeof value === "string" &&
+        EMAIL_REGEX.test(value.trim())
+    );
+}
+
+
+// =============================================================
+// HELPER: AUTHENTICATED USER VALIDATION
+// =============================================================
+
+function getAuthenticatedUserId(req) {
+
+    if (!req.user || !req.user._id) {
+
+        throwControllerError(
+            "Unauthorized access",
+            401,
+            "UNAUTHORIZED"
+        );
+    }
+
+    if (!isValidObjectId(req.user._id)) {
+
+        throwControllerError(
+            "Invalid authenticated user",
+            401,
+            "INVALID_AUTHENTICATED_USER"
+        );
+    }
+
+    return req.user._id;
+}
+
+
+// =============================================================
+// HELPER: REQUEST PARAMETER ID VALIDATION
+// =============================================================
+
+function validateRequestId(value, fieldName) {
+
+    if (!isNonEmptyString(value)) {
+
+        throwControllerError(
+            `${fieldName} is required`,
+            400,
+            "MISSING_ID"
+        );
+    }
+
+    const normalizedId = value.trim();
+
+    if (!isValidObjectId(normalizedId)) {
+
+        throwControllerError(
+            `Invalid ${fieldName.toLowerCase()}`,
+            400,
+            "INVALID_ID"
+        );
+    }
+
+    return normalizedId;
+}
+
+
+// =============================================================
+// HELPER: VERIFY USER STILL EXISTS
+// =============================================================
+
+async function verifyUserExists(authenticatedUserId) {
+
+    const user = await UserModel
+        .findById(authenticatedUserId)
+        .select("_id")
+        .lean();
+
+    if (!user) {
+
+        throwControllerError(
+            "User no longer exists",
+            401,
+            "AUTHENTICATED_USER_NOT_FOUND"
+        );
+    }
+
+    return user;
+}
+
+
+// =============================================================
+// HELPER: COMMON ERROR RESPONSE
+// =============================================================
+
+function handleControllerError(res, error, handlerName) {
+
+    if (error instanceof RewardControllerError) {
+
+        if (error.statusCode >= 500) {
+
+            console.error(
+                `${handlerName}:`,
+                error.code,
+                error.message
+            );
+        }
+
+        return res.status(error.statusCode).json({
+
+            message: error.message,
+
+            status: "Failure"
+        });
+    }
+
+    console.error(
+        `${handlerName} error:`,
+        error
+    );
+
+    return res.status(500).json({
+
+        message: "Internal server error.",
+
+        status: "Failure"
+    });
+}
+
+
+// =============================================================
+// HELPER: VALIDATE REWARD DATABASE DOCUMENT
+// =============================================================
+
+function validateRewardData(reward) {
+
+    if (!reward || typeof reward !== "object") {
+
+        throwControllerError(
+            "Invalid reward data",
+            500,
+            "INVALID_REWARD_DATA"
+        );
+    }
+
+    // Reward ID validation.
+
+    if (!isValidObjectId(reward._id)) {
+
+        throwControllerError(
+            "Invalid reward data",
+            500,
+            "INVALID_REWARD_ID"
+        );
+    }
+
+    // Reward title validation.
+
+    if (!isNonEmptyString(reward.title)) {
+
+        throwControllerError(
+            "Invalid reward data",
+            500,
+            "INVALID_REWARD_TITLE"
+        );
+    }
+
+    // Reward description validation.
+
+    if (!isNonEmptyString(reward.description)) {
+
+        throwControllerError(
+            "Invalid reward data",
+            500,
+            "INVALID_REWARD_DESCRIPTION"
+        );
+    }
+
+    // Voucher provider validation.
+
+    if (!isNonEmptyString(reward.voucherProvider)) {
+
+        throwControllerError(
+            "Invalid reward data",
+            500,
+            "INVALID_VOUCHER_PROVIDER"
+        );
+    }
+
+    // Points required validation.
+
+    if (!isValidInteger(reward.pointsRequired, 1)) {
+
+        throwControllerError(
+            "Invalid reward points data",
+            500,
+            "INVALID_REWARD_POINTS"
+        );
+    }
+
+    // Voucher value validation.
+
+    if (!isValidNumber(reward.voucherValue, 0)) {
+
+        throwControllerError(
+            "Invalid reward voucher value",
+            500,
+            "INVALID_VOUCHER_VALUE"
+        );
+    }
+
+    // Reward stock validation.
+
+    if (!isValidInteger(reward.stock, 0)) {
+
+        throwControllerError(
+            "Invalid reward stock data",
+            500,
+            "INVALID_REWARD_STOCK"
+        );
+    }
+
+    // Reward status validation.
+
+    if (!REWARD_STATUSES.includes(reward.status)) {
+
+        throwControllerError(
+            "Invalid reward status data",
+            500,
+            "INVALID_REWARD_STATUS"
+        );
+    }
+
+    // Expiry date validation.
+    // null means that the reward does not expire.
+
+    if (
+        reward.expiryDate !== null &&
+        reward.expiryDate !== undefined &&
+        !isValidDate(reward.expiryDate)
+    ) {
+
+        throwControllerError(
+            "Invalid reward expiry date",
+            500,
+            "INVALID_REWARD_EXPIRY"
+        );
+    }
+
+    return true;
+}
+
+
+// =============================================================
+// HELPER: VALIDATE REWARD AVAILABILITY
+// =============================================================
+
+function validateRewardAvailability(
+    reward,
+    currentTime = new Date()
+) {
+
+    if (reward.status === "inactive") {
+
+        throwControllerError(
+            "Reward is not available",
+            404,
+            "REWARD_UNAVAILABLE"
+        );
+    }
+
+    if (
+        reward.status === "out_of_stock" ||
+        reward.stock === 0
+    ) {
+
+        throwControllerError(
+            "Reward is out of stock",
+            404,
+            "REWARD_OUT_OF_STOCK"
+        );
+    }
+
+    if (reward.status !== "active") {
+
+        throwControllerError(
+            "Reward is not available",
+            404,
+            "REWARD_UNAVAILABLE"
+        );
+    }
+
+    if (
+        reward.expiryDate !== null &&
+        reward.expiryDate !== undefined
+    ) {
+
+        const expiryTime = new Date(
+            reward.expiryDate
+        );
+
+        if (expiryTime <= currentTime) {
+
+            throwControllerError(
+                "Reward has expired",
+                404,
+                "REWARD_EXPIRED"
+            );
+        }
+    }
+
+    return true;
+}
+
+
+// =============================================================
+// HELPER: VALIDATE REDEMPTION DOCUMENT
+// =============================================================
+
+function validateRedemptionData(
+    redemption,
+    authenticatedUserId
+) {
+
+    if (
+        !redemption ||
+        typeof redemption !== "object"
+    ) {
+
+        throwControllerError(
+            "Invalid redemption data",
+            500,
+            "INVALID_REDEMPTION_DATA"
+        );
+    }
+
+    // Redemption ID validation.
+
+    if (!isValidObjectId(redemption._id)) {
+
+        throwControllerError(
+            "Invalid redemption data",
+            500,
+            "INVALID_REDEMPTION_ID"
+        );
+    }
+
+    // Ownership validation.
+
+    if (!isValidObjectId(redemption.userId)) {
+
+        throwControllerError(
+            "Invalid redemption ownership data",
+            500,
+            "INVALID_REDEMPTION_OWNER"
+        );
+    }
+
+    if (
+        redemption.userId.toString() !==
+        authenticatedUserId.toString()
+    ) {
+
+        throwControllerError(
+            "Invalid redemption ownership data",
+            500,
+            "REDEMPTION_OWNERSHIP_MISMATCH"
+        );
+    }
+
+    // Reward reference validation.
+
+    if (
+        redemption.rewardId !== null &&
+        redemption.rewardId !== undefined &&
+        !isValidObjectId(redemption.rewardId)
+    ) {
+
+        throwControllerError(
+            "Invalid redemption reward data",
+            500,
+            "INVALID_REDEMPTION_REWARD_ID"
+        );
+    }
+
+    // Reward title snapshot validation.
+
+    if (!isNonEmptyString(redemption.rewardTitle)) {
+
+        throwControllerError(
+            "Invalid redemption reward data",
+            500,
+            "INVALID_REDEMPTION_TITLE"
+        );
+    }
+
+    // Points spent validation.
+
+    if (!isValidInteger(redemption.pointsSpent, 1)) {
+
+        throwControllerError(
+            "Invalid redemption points data",
+            500,
+            "INVALID_REDEMPTION_POINTS"
+        );
+    }
+
+    // Voucher value validation.
+
+    if (!isValidNumber(redemption.voucherValue, 0)) {
+
+        throwControllerError(
+            "Invalid redemption voucher data",
+            500,
+            "INVALID_REDEMPTION_VALUE"
+        );
+    }
+
+    // Voucher provider validation.
+
+    if (!isNonEmptyString(redemption.voucherProvider)) {
+
+        throwControllerError(
+            "Invalid redemption voucher data",
+            500,
+            "INVALID_REDEMPTION_PROVIDER"
+        );
+    }
+
+    // Redemption status validation.
+
+    if (!REDEMPTION_STATUSES.includes(redemption.status)) {
+
+        throwControllerError(
+            "Invalid redemption status data",
+            500,
+            "INVALID_REDEMPTION_STATUS"
+        );
+    }
+
+    // Redemption date validation.
+
+    if (!isValidDate(redemption.redeemedAt)) {
+
+        throwControllerError(
+            "Invalid redemption date data",
+            500,
+            "INVALID_REDEMPTION_DATE"
+        );
+    }
+
+    /*
+        Existing redemption records may not contain deliveryEmail.
+
+        Missing deliveryEmail is allowed for historical records.
+        New redemption documents must contain a valid email.
+    */
+
+    if (
+        redemption.deliveryEmail !== null &&
+        redemption.deliveryEmail !== undefined &&
+        !isValidEmail(redemption.deliveryEmail)
+    ) {
+
+        throwControllerError(
+            "Invalid redemption delivery email",
+            500,
+            "INVALID_DELIVERY_EMAIL"
+        );
+    }
+
+    // Completion date validation.
+
+    if (
+        redemption.completedAt !== null &&
+        redemption.completedAt !== undefined &&
+        !isValidDate(redemption.completedAt)
+    ) {
+
+        throwControllerError(
+            "Invalid redemption completion date",
+            500,
+            "INVALID_COMPLETION_DATE"
+        );
+    }
+
+    return true;
+}
+
+
+// =============================================================
+// HELPER: PREPARE SAFE REDEMPTION RESPONSE
+// =============================================================
+
+function prepareRedemptionResponse(redemption) {
+
+    /*
+        Explicitly allow only fields required by the frontend.
+
+        Never expose:
+
+            voucherCode
+            userId
+            ownerEmailSentAt
+            ownerEmailAttempts
+
+        The owner's email processing status is returned separately
+        by the redemption creation endpoint.
+    */
+
+    return {
+
+        _id: redemption._id,
+
+        rewardId: redemption.rewardId,
+
+        rewardTitle: redemption.rewardTitle,
+
+        pointsSpent: redemption.pointsSpent,
+
+        voucherValue: redemption.voucherValue,
+
+        voucherProvider: redemption.voucherProvider,
+
+        deliveryEmail: redemption.deliveryEmail ?? null,
+
+        status: redemption.status,
+
+        redeemedAt: redemption.redeemedAt,
+
+        completedAt: redemption.completedAt ?? null
+    };
+}
+
+
+// =============================================================
+// HELPER: VALIDATE POINT TRANSACTION DOCUMENT
+// =============================================================
+
+function validatePointTransaction(
+    transaction,
+    authenticatedUserId
+) {
+
+    if (
+        !transaction ||
+        typeof transaction !== "object"
+    ) {
+
+        throwControllerError(
+            "Invalid transaction history data",
+            500
+        );
+    }
+
+    // Transaction ID validation.
+
+    if (!isValidObjectId(transaction._id)) {
+
+        throwControllerError(
+            "Invalid transaction history data",
+            500
+        );
+    }
+
+    // User ID validation.
+
+    if (!isValidObjectId(transaction.userId)) {
+
+        throwControllerError(
+            "Invalid transaction ownership data",
+            500
+        );
+    }
+
+    // Ownership validation.
+
+    if (
+        transaction.userId.toString() !==
+        authenticatedUserId.toString()
+    ) {
+
+        throwControllerError(
+            "Invalid transaction ownership data",
+            500
+        );
+    }
+
+    // Transaction type validation.
+
+    if (!TRANSACTION_TYPES.includes(transaction.type)) {
+
+        throwControllerError(
+            "Invalid transaction history data",
+            500
+        );
+    }
+
+    // Transaction points validation.
+
+    if (!isValidInteger(transaction.points, 1)) {
+
+        throwControllerError(
+            "Invalid transaction points data",
+            500
+        );
+    }
+
+    // Remaining balance validation.
+
+    if (!isValidInteger(transaction.balanceAfter, 0)) {
+
+        throwControllerError(
+            "Invalid transaction balance data",
+            500
+        );
+    }
+
+    // Transaction description validation.
+
+    if (!isNonEmptyString(transaction.description)) {
+
+        throwControllerError(
+            "Invalid transaction description",
+            500
+        );
+    }
+
+    // Transaction date validation.
+
+    if (!isValidDate(transaction.createdAt)) {
+
+        throwControllerError(
+            "Invalid transaction date data",
+            500
+        );
+    }
+
+    // Optional references validation.
+
+    const referenceFields = [
+        "activityId",
+        "rewardId",
+        "redemptionId"
+    ];
+
+    for (const field of referenceFields) {
+
+        const value = transaction[field];
+
+        if (
+            value !== null &&
+            value !== undefined &&
+            !isValidObjectId(value)
+        ) {
+
+            throwControllerError(
+                "Invalid transaction reference data",
+                500
+            );
+        }
+    }
+
+    return true;
+}
+
+
+// =============================================================
+// HELPER: SEND OWNER REDEMPTION NOTIFICATION
+// =============================================================
+
+async function notifyRewardOwner(redemption, userName) {
+
+    /*
+        IMPORTANT:
+
+        This function must only be called AFTER the MongoDB
+        redemption transaction has successfully committed.
+
+        Never send external emails inside withTransaction().
+        MongoDB may automatically retry a transaction callback.
+    */
+
+    let ownerEmailStatus = "pending";
+    let ownerEmailSentAt = null;
+
     try {
 
-        // Check whether authentication middleware has attached the authenticated user to req.user
-        if(!req.user || !req.user._id){
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
+        // Validate configured owner's email.
+
+        const ownerEmail = (
+            process.env.REWARD_OWNER_EMAIL?.replace(/^"|"$/g, "").trim() ||
+            "pritamdeb9123@gmail.com"
+        );
+        if (!isValidEmail(ownerEmail)) {
+
+            throw new Error(
+                "Reward owner email is not configured correctly"
+            );
         }
 
-        // Validate authenticated user's MongoDB ObjectId.
-        if(!mongoose.Types.ObjectId.isValid(req.user._id)){
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
+        // Validate user's registered delivery email.
+
+        if (!isValidEmail(redemption.deliveryEmail)) {
+
+            throw new Error(
+                "Invalid redemption delivery email"
+            );
         }
 
-        // Use one fixed timestamp for the complete request.
-        // This avoids different rewards being evaluated against slightly different times.
-        const currentTime = new Date();
+        // Record the email processing attempt.
+
+        const attemptUpdateResult =
+            await RewardRedemptionModel.updateOne(
+                {
+                    _id: redemption._id,
+                    status: "pending",
+                    ownerEmailStatus: {
+                        $in: ["pending", "failed"]
+                    }
+                },
+                {
+                    $inc: {
+                        ownerEmailAttempts: 1
+                    }
+                }
+            );
+
+        if (attemptUpdateResult.modifiedCount !== 1) {
+
+            throw new Error(
+                "Unable to record owner email attempt"
+            );
+        }
+
+        // Send email to the platform owner.
+
+        const emailResponse =
+            await sendRewardRedemptionRequestEmail({
+
+                ownerEmail: ownerEmail.trim(),
+
+                userName: userName,
+
+                userEmail: redemption.deliveryEmail,
+
+                rewardTitle: redemption.rewardTitle,
+
+                voucherProvider: redemption.voucherProvider,
+
+                voucherValue: redemption.voucherValue,
+
+                pointsSpent: redemption.pointsSpent,
+
+                redemptionId: redemption._id.toString(),
+
+                redeemedAt: new Date(
+                    redemption.redeemedAt
+                ).toISOString()
+            });
+
+        // Validate EmailJS response.
+
+        if (
+            !emailResponse ||
+            emailResponse.status !== 200
+        ) {
+
+            throw new Error(
+                "EmailJS did not accept the redemption request"
+            );
+        }
+
+        ownerEmailStatus = "sent";
+
+        ownerEmailSentAt = new Date();
+
+        console.log(
+            "Reward owner notification accepted:",
+            redemption._id.toString()
+        );
+
+    } catch (emailError) {
+
+        ownerEmailStatus = "failed";
+
+        ownerEmailSentAt = null;
+
+        console.error(
+            "Reward owner notification failed:",
+            redemption._id.toString(),
+            emailError
+        );
+    }
+
+
+    // =========================================================
+    // STORE EMAIL PROCESSING RESULT
+    // =========================================================
+
+    try {
+
+        const trackingUpdateResult =
+            await RewardRedemptionModel.updateOne(
+                {
+                    _id: redemption._id,
+
+                    // Do not overwrite an already successful email
+                    // status with a failed attempt.
+                    ownerEmailStatus: {
+                        $ne: "sent"
+                    }
+                },
+                {
+                    $set: {
+
+                        ownerEmailStatus,
+
+                        ownerEmailSentAt
+                    }
+                }
+            );
+
+        if (trackingUpdateResult.matchedCount !== 1) {
+
+            console.warn(
+                "Owner email tracking record was not updated:",
+                redemption._id.toString()
+            );
+        }
+
+    } catch (trackingError) {
 
         /*
-            A reward is considered available only when:
+            The redemption has already committed.
 
-            1. status = active
-            2. stock > 0
-            3. expiryDate is null
-               OR
-               expiryDate is in the future
+            A tracking failure must not cause the redemption
+            endpoint to return an incorrect failure response.
         */
 
+        console.error(
+            "Reward email tracking update failed:",
+            redemption._id.toString(),
+            trackingError
+        );
+    }
+
+    return {
+
+        ownerEmailStatus,
+
+        ownerEmailSentAt
+    };
+}
+
+
+// =============================================================
+// 1. GET ALL AVAILABLE REWARDS
+// =============================================================
+
+async function getAllRewardHandler(req, res) {
+
+    try {
+
+        // Authentication validation.
+
+        getAuthenticatedUserId(req);
+
+        const currentTime = new Date();
+
+
+        // =====================================================
+        // FETCH AVAILABLE REWARDS
+        // =====================================================
+
         const rewards = await RewardModel.find({
+
             status: "active",
 
-            // Reward must have at least one item available.
             stock: {
                 $gt: 0
             },
 
-            // Reward without expiry OR reward whose expiry is still in the future.
             $or: [
+
                 {
                     expiryDate: null
                 },
+
                 {
                     expiryDate: {
                         $gt: currentTime
@@ -58,1244 +1065,895 @@ async function getAllRewardHandler(req, res) {
             ]
         })
 
-        // Return only fields that the client actually needs.
-        .select("title description pointsRequired voucherValue voucherProvider stock expiryDate status createdAt")
+            .select(
+                "_id title description pointsRequired " +
+                "voucherValue voucherProvider stock " +
+                "expiryDate status createdAt"
+            )
 
-        // Lowest points requirement first.
-        // If two rewards require the same points,
-        // newest reward comes first.
-        .sort({
-            pointsRequired: 1,
-            createdAt: -1
-        })
+            .sort({
 
-        // Return plain JavaScript objects instead of Mongoose documents.
-        .lean();
+                pointsRequired: 1,
+
+                createdAt: -1,
+
+                _id: -1
+            })
+
+            .lean();
 
 
-        // =========================================================
-        // 4. DEFENSIVE RESPONSE VALIDATION
-        // =========================================================
+        // =====================================================
+        // DEFENSIVE RESPONSE VALIDATION
+        // =====================================================
 
-        /*
-            Mongoose schema validation protects data when it is
-            normally created/updated through Mongoose.
+        if (!Array.isArray(rewards)) {
 
-            However, production systems can still contain malformed
-            legacy/imported/database data.
-
-            Therefore, validate the returned records before exposing
-            them to the client.
-        */
-
-        if(!Array.isArray(rewards)){
-            // console.error("Unexpected reward query result: expected an array.");
-
-            return res.status(500).json({
-                message: "Internal server error.",
-                status: "Failure"
-            });
+            throwControllerError(
+                "Invalid reward data",
+                500
+            );
         }
-
 
         const validRewards = rewards.filter((reward) => {
 
-            if(!reward || typeof reward !== "object"){
+            try {
+
+                validateRewardData(reward);
+
+                validateRewardAvailability(
+                    reward,
+                    currentTime
+                );
+
+                return true;
+
+            } catch (error) {
+
+                console.warn(
+                    "Skipping invalid or unavailable reward:",
+                    reward?._id,
+                    error.message
+                );
+
                 return false;
             }
-
-            if(!reward._id || !mongoose.Types.ObjectId.isValid(reward._id)){
-                return false;
-            }
-
-            if(typeof reward.title !== "string" || reward.title.trim().length === 0){
-                return false;
-            }
-
-            if(typeof reward.description !== "string" || reward.description.trim().length === 0){
-                return false;
-            }
-
-            // Voucher provider validation
-            if(typeof reward.voucherProvider !== "string" || reward.voucherProvider.trim().length === 0){
-                return false;
-            }
-
-            // pointsRequired validation
-            if(!Number.isFinite(reward.pointsRequired) ||!Number.isInteger(reward.pointsRequired) || reward.pointsRequired < 1){
-                return false;
-            }
-
-            // voucherValue validation
-            if(!Number.isFinite(reward.voucherValue) || reward.voucherValue < 0){
-                return false;
-            }
-
-            // Stock validation
-            if(!Number.isFinite(reward.stock) || !Number.isInteger(reward.stock) || reward.stock <= 0){
-                return false;
-            }
-
-            // Status validation
-            if(reward.status !== "active"){
-                return false;
-            }
-
-            // Expiry validation
-            if(reward.expiryDate !== null){
-                const expiryTime = new Date(reward.expiryDate);
-                // Invalid date
-                if(Number.isNaN(expiryTime.getTime())) {
-                    return false;
-                }
-
-                // Already expired or expires exactly now
-                if(expiryTime <= currentTime){
-                    return false;
-                }
-            }
-            // Reward passed all validation checks.
-            return true;
         });
 
+
+        // =====================================================
+        // SUCCESS RESPONSE
+        // =====================================================
+
         return res.status(200).json({
+
             message: "Available rewards fetched successfully",
+
             status: "success",
+
             count: validRewards.length,
+
             data: validRewards
         });
 
-    } catch (err) {
-        console.error("Get all rewards error:",err);
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
+    } catch (error) {
+
+        return handleControllerError(
+            res,
+            error,
+            "getAllRewardHandler"
+        );
     }
 }
 
-async function  getRewardHandler(req, res){
-    const {rewardId} = req.params;
-    try{
 
-        if(!req.user || !req.user._id){
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "failure"
-            });
+// =============================================================
+// 2. GET SINGLE REWARD
+// =============================================================
+
+async function getRewardHandler(req, res) {
+
+    try {
+
+        // Authentication validation.
+
+        getAuthenticatedUserId(req);
+
+
+        // Reward ID validation.
+
+        const rewardId = validateRequestId(
+            req.params?.rewardId,
+            "Reward ID"
+        );
+
+
+        // =====================================================
+        // FETCH REWARD
+        // =====================================================
+
+        const reward = await RewardModel
+            .findById(rewardId)
+            .select(REWARD_SELECT)
+            .lean();
+
+        if (!reward) {
+
+            throwControllerError(
+                "Reward not found",
+                404,
+                "REWARD_NOT_FOUND"
+            );
         }
 
-        if(!mongoose.Types.ObjectId.isValid(req.user._id)){
 
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "failure"
-            });
-        }
+        // =====================================================
+        // VALIDATE REWARD
+        // =====================================================
 
-        if(!rewardId){
-            return res.status(400).json({
-                message: "Reward id is required",
-                status: "failure"
-            });
-        }
+        validateRewardData(reward);
 
-        if(typeof rewardId !== "string" || rewardId.trim().length === 0){
-            return res.status(400).json({
-                message: "Reward id is required",
-                status: "failure"
-            });
-        }
+        validateRewardAvailability(
+            reward,
+            new Date()
+        );
 
-        const trimmedRewardId = rewardId.trim();
 
-        if(!mongoose.Types.ObjectId.isValid(trimmedRewardId)){
-            return res.status(400).json({
-                message: "Invalid reward id",
-                status: "failure"
-            });
-        }
-
-        const reward = await RewardModel.findById(trimmedRewardId)
-        .select("title description pointsRequired voucherValue voucherProvider stock expiryDate status createdAt updatedAt")
-        .lean();
-
-        if(!reward){
-            return res.status(404).json({
-                message: "Reward not found",
-                status: "failure"
-            })
-        }
-
-        const currentTime = new Date();
-
-        if(!reward._id || !mongoose.Types.ObjectId.isValid(reward._id)){
-            // console.error(`Invalid reward ID found in database: ${trimmedRewardId}`);
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "failure"
-            });
-        }
-
-        if(typeof reward.title !== "string" || reward.title.trim().length === 0){
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "Failure"
-            });
-        }
-
-        if (typeof reward.description !== "string" || reward.description.trim().length === 0){
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "Failure"
-            });
-        }
-
-        if (typeof reward.voucherProvider !== "string" || reward.voucherProvider.trim().length === 0){
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "Failure"
-            });
-        }
-        
-        if(!Number.isFinite(reward.pointsRequired) || !Number.isInteger(reward.pointsRequired) || reward.pointsRequired < 1){
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "Failure"
-            });
-        }
-
-        if (!Number.isFinite(reward.voucherValue) || reward.voucherValue < 0){
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "Failure"
-            });
-        }
-
-        if (!Number.isFinite(reward.stock) || !Number.isInteger(reward.stock)){
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "Failure"
-            });
-        }
-
-        if (reward.status !== "active") {
-            return res.status(404).json({
-                message: "Reward is not available",
-                status: "Failure"
-            });
-        }
-
-        if (reward.stock < 0) {
-            return res.status(500).json({
-                message: "Invalid reward stock",
-                status: "Failure"
-            });
-        }
-
-        if (reward.stock === 0) {
-            return res.status(404).json({
-                message: "Reward is out of stock",
-                status: "Failure"
-            });
-        }
-
-        if(reward.expiryDate !== null){
-            const expiryTime = new Date(reward.expiryDate);
-            // Invalid date stored in database.
-            if(Number.isNaN(expiryTime.getTime())){
-                // console.error(`Invalid expiryDate for reward: ${trimmedRewardId}`);
-
-                return res.status(500).json({
-                    message: "Invalid reward expiry date",
-                    status: "Failure"
-                });
-            }
-
-            if(expiryTime <= currentTime){
-                return res.status(404).json({
-                    message: "Reward has expired",
-                    status: "Failure"
-                });
-            }
-        }
+        // =====================================================
+        // SUCCESS RESPONSE
+        // =====================================================
 
         return res.status(200).json({
+
             message: "Reward fetched successfully",
+
             status: "success",
+
             data: reward
         });
 
-    }catch (err) {
-        console.error("Get reward error:",err);
+    } catch (error) {
 
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
+        return handleControllerError(
+            res,
+            error,
+            "getRewardHandler"
+        );
     }
 }
 
+
+// =============================================================
+// 3. GET AUTHENTICATED USER'S POINTS
+// =============================================================
+
 async function getMyPointsHandler(req, res) {
+
     try {
 
-        if(!req.user || !req.user._id){
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
-        }
+        const authenticatedUserId =
+            getAuthenticatedUserId(req);
 
-        // Validate the authenticated user's MongoDB ObjectId.
-        if (!mongoose.Types.ObjectId.isValid(req.user._id)) {
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
-        }
 
-        const user = await UserModel.findById(req.user._id)
+        // =====================================================
+        // FETCH USER
+        // =====================================================
+
+        const user = await UserModel
+            .findById(authenticatedUserId)
             .select("_id points")
             .lean();
 
-        if(!user){
-            return res.status(401).json({
-                message: "User no longer exists",
-                status: "Failure"
-            });
+        if (!user) {
+
+            throwControllerError(
+                "User no longer exists",
+                401,
+                "AUTHENTICATED_USER_NOT_FOUND"
+            );
         }
 
-        if (!Number.isFinite(user.points) || !Number.isInteger(user.points) || user.points < 0){
-            return res.status(500).json({
-                message: "Invalid user points data",
-                status: "Failure"
-            });
+
+        // =====================================================
+        // VALIDATE USER POINTS
+        // =====================================================
+
+        if (!isValidInteger(user.points, 0)) {
+
+            throwControllerError(
+                "Invalid user points data",
+                500,
+                "INVALID_USER_POINTS"
+            );
         }
+
+
+        // =====================================================
+        // SUCCESS RESPONSE
+        // =====================================================
 
         return res.status(200).json({
+
             message: "Points fetched successfully",
+
             status: "success",
+
             data: {
+
                 points: user.points
             }
         });
 
-    } catch (err) {
-        console.error("Get my points error:",err);
+    } catch (error) {
 
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
+        return handleControllerError(
+            res,
+            error,
+            "getMyPointsHandler"
+        );
     }
 }
 
+
+// =============================================================
+// 4. GET AUTHENTICATED USER'S POINTS HISTORY
+// =============================================================
+
 async function getMyPointsHistoryHandler(req, res) {
+
     try {
 
-        // 1. AUTHENTICATION VALIDATION
-        /*
-            protectedRouteMiddleware should already verify the JWT
-            and attach the authenticated user to req.user.
+        const authenticatedUserId =
+            getAuthenticatedUserId(req);
 
-            This handler does not accept userId from:
-                - req.body
-                - req.params
-                - req.query
-
-            The authenticated user's ID comes only from req.user.
-        */
-
-        if(!req.user || !req.user._id){
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
-        }
-
-        // Validate authenticated user's MongoDB ObjectId.
-        if(!mongoose.Types.ObjectId.isValid(req.user._id)){
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
-        }
-
-        // Store the authenticated user's ID.
-        const authenticatedUserId = req.user._id;
+        await verifyUserExists(
+            authenticatedUserId
+        );
 
 
-        // 2. FETCH CURRENT USER'S TRANSACTION HISTORY
-        /*
-            IMPORTANT SECURITY CHECK:
+        // =====================================================
+        // FETCH USER'S POINT TRANSACTIONS
+        // =====================================================
 
-            The query explicitly filters by the authenticated user's ID.
-            Therefore, transactions belonging to other users cannot be returned by this endpoint.
-        */
+        const transactions =
+            await PointTransactionModel.find({
 
-        const transactions = await PointTransactionModel.find({
-            userId: authenticatedUserId
-        })
+                userId: authenticatedUserId
+            })
 
-        // Return only fields required by the client.
-        .select(
-            "type points balanceAfter activityId rewardId redemptionId description createdAt"
-        )
+                /*
+                    userId must be selected because ownership
+                    validation is performed below.
+                */
 
-        /*
-            Newest transaction first.
+                .select(
 
-            _id is used as a secondary deterministic ordering
-            mechanism when two transactions have the same timestamp.
-        */
-        .sort({
-            createdAt: -1,
-            _id: -1
-        })
+                    "_id userId type points balanceAfter " +
 
-        // Return plain JavaScript objects.
-        .lean();
+                    "activityId rewardId redemptionId " +
+
+                    "description createdAt"
+                )
+
+                .sort({
+
+                    createdAt: -1,
+
+                    _id: -1
+                })
+
+                .lean();
 
 
-        // 3. TRANSACTION HISTORY VALIDATION
+        // =====================================================
+        // VALIDATE QUERY RESULT
+        // =====================================================
+
         if (!Array.isArray(transactions)) {
-            // console.error("Unexpected transaction query result: expected an array.");
 
-            return res.status(500).json({
-                message: "Invalid transaction history data",
-                status: "Failure"
-            });
+            throwControllerError(
+                "Invalid transaction history data",
+                500
+            );
         }
 
 
-        // 4. TRANSACTION DATA VALIDATION
+        // =====================================================
+        // VALIDATE TRANSACTIONS
+        // =====================================================
+
         const validTransactions = [];
 
-        for(const transaction of transactions){
-            // Transaction object validation
-            if (!transaction || typeof transaction !== "object"){
-                // console.error("Invalid transaction object found.");
+        for (const transaction of transactions) {
 
-                return res.status(500).json({
-                    message: "Invalid transaction history data",
-                    status: "Failure"
-                });
-            }
+            validatePointTransaction(
+                transaction,
+                authenticatedUserId
+            );
 
-            // Transaction ID validation
-            if (!transaction._id || !mongoose.Types.ObjectId.isValid(transaction._id)){
-                // console.error("Invalid transaction ID found.");
+            // Remove internal ownership field.
 
-                return res.status(500).json({
-                    message: "Invalid transaction history data",
-                    status: "Failure"
-                });
-            }
+            const {
+                userId,
+                ...safeTransaction
+            } = transaction;
 
-            // User ID validation
-            if (!transaction.userId || !mongoose.Types.ObjectId.isValid(transaction.userId)){
-                // console.error(`Invalid userId in transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction history data",
-                    status: "Failure"
-                });
-            }
-
-            // Ownership validation
-            /*
-                This is an additional defensive ownership check.
-
-                The MongoDB query already filters by userId, but
-                checking again prevents accidentally exposing a
-                transaction if the query is changed incorrectly
-                in the future.
-            */
-
-            if (transaction.userId.toString() !== authenticatedUserId.toString()){
-                // console.error(`Ownership mismatch for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction ownership data",
-                    status: "Failure"
-                });
-            }
-
-            // Transaction type validation
-            if (transaction.type !== "earned" && transaction.type !== "spent"){
-                // console.error(`Invalid transaction type for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction history data",
-                    status: "Failure"
-                });
-            }
-
-            // Points validation
-            /*
-                Points are always stored as positive integers.
-
-                type = earned -> points earned
-                type = spent  -> points spent
-            */
-            if(!Number.isFinite(transaction.points) || !Number.isInteger(transaction.points) || transaction.points <= 0){
-                // console.error(`Invalid points for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction points data",
-                    status: "Failure"
-                });
-            }
-
-            // Balance validation
-            if(!Number.isFinite(transaction.balanceAfter) || !Number.isInteger(transaction.balanceAfter) || transaction.balanceAfter < 0){
-                // console.error(`Invalid balanceAfter for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction balance data",
-                    status: "Failure"
-                });
-            }
-
-            // Description validation
-            if(typeof transaction.description !== "string" || transaction.description.trim().length === 0){
-                // console.error(`Invalid description for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction description",
-                    status: "Failure"
-                });
-            }
-
-            // CreatedAt validation
-            if (!transaction.createdAt) {
-                // console.error(`Missing createdAt for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction date data",
-                    status: "Failure"
-                });
-            }
-
-            const createdAt = new Date(transaction.createdAt);
-
-            if (Number.isNaN(createdAt.getTime())) {
-                // console.error(`Invalid createdAt for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction date data",
-                    status: "Failure"
-                });
-            }
-
-            // Optional reference validation
-            if(transaction.activityId !== null && transaction.activityId !== undefined && !mongoose.Types.ObjectId.isValid(transaction.activityId)){
-                // console.error(`Invalid activityId for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction reference data",
-                    status: "Failure"
-                });
-            }
-
-
-            if(transaction.rewardId !== null && transaction.rewardId !== undefined && !mongoose.Types.ObjectId.isValid(transaction.rewardId)){
-                // console.error(`Invalid rewardId for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction reference data",
-                    status: "Failure"
-                });
-            }
-
-
-            if (transaction.redemptionId !== null && transaction.redemptionId !== undefined && !mongoose.Types.ObjectId.isValid(transaction.redemptionId)){
-                // console.error(`Invalid redemptionId for transaction: ${transaction._id}`);
-
-                return res.status(500).json({
-                    message: "Invalid transaction reference data",
-                    status: "Failure"
-                });
-            }
-
-            // Transaction passed every validation check.
-            validTransactions.push(transaction);
+            validTransactions.push(
+                safeTransaction
+            );
         }
 
-        // 5. RESPONSE
-        /*
-            If the user has no transaction history,
-            validTransactions will simply be [].
 
-            This is a successful request, not an error.
-        */
+        // =====================================================
+        // SUCCESS RESPONSE
+        // =====================================================
 
         return res.status(200).json({
+
             message: "Point transaction history fetched successfully",
+
             status: "success",
+
             count: validTransactions.length,
+
             data: validTransactions
         });
 
-    }catch(err){
-        // 6. ERROR HANDLING
-        console.error("Get my points history error:",err);
+    } catch (error) {
 
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
+        return handleControllerError(
+            res,
+            error,
+            "getMyPointsHistoryHandler"
+        );
     }
 }
 
+
+// =============================================================
+// 5. REDEEM REWARD
+// =============================================================
+
 async function redeemRewardHandler(req, res) {
 
-    /*
-        protectedRouteMiddleware should already:
+    let session = null;
 
-        1. Read JWT from cookie
-        2. Verify JWT
-        3. Find the user
-        4. Attach the user to req.user
+    let redemptionResult = null;
 
-        This handler does not accept userId from:
-            - req.body
-            - req.query
-            - req.params
+    let newBalance = null;
 
-        The authenticated user's identity comes from req.user.
-    */
+    let remainingStock = null;
 
-    if (!req.user || !req.user._id) {
-        return res.status(401).json({
-            message: "Unauthorized access",
-            status: "Failure"
-        });
-    }
-
-
-    // Validate authenticated user's ObjectId.
-    if (!mongoose.Types.ObjectId.isValid(req.user._id)) {
-        return res.status(401).json({
-            message: "Invalid authenticated user",
-            status: "Failure"
-        });
-    }
-
-
-    // Store authenticated user's ID.
-    const authenticatedUserId = req.user._id;
-
-
-    // =============================================================
-    // 2. REWARD ID VALIDATION
-    // =============================================================
-    const { rewardId } = req.params;
-
-
-    // Reward ID missing.
-    if (rewardId === undefined || rewardId === null) {
-        return res.status(400).json({
-            message: "Reward ID is required",
-            status: "Failure"
-        });
-    }
-
-
-    // Reward ID empty.
-    if (typeof rewardId !== "string" || rewardId.trim().length === 0){
-        return res.status(400).json({
-            message: "Reward ID is required",
-            status: "Failure"
-        });
-    }
-
-
-    const trimmedRewardId = rewardId.trim();
-
-
-    // Validate MongoDB ObjectId.
-    if (!mongoose.Types.ObjectId.isValid(trimmedRewardId)) {
-        return res.status(400).json({
-            message: "Invalid reward ID",
-            status: "Failure"
-        });
-    }
-
-
-    // =============================================================
-    // 3. CREATE MONGODB SESSION
-    // =============================================================
-
-    const session = await mongoose.startSession();
+    let userName = null;
 
 
     try {
 
-        // =========================================================
-        // 4. TRANSACTION
-        // =========================================================
+        // =====================================================
+        // 1. AUTHENTICATION VALIDATION
+        // =====================================================
 
-        let redemptionResult = null;
-        let newBalance = null;
-        let remainingStock = null;
+        const authenticatedUserId =
+            getAuthenticatedUserId(req);
 
+
+        // =====================================================
+        // 2. REWARD ID VALIDATION
+        // =====================================================
+
+        const rewardId = validateRequestId(
+            req.params?.rewardId,
+            "Reward ID"
+        );
+
+
+        // =====================================================
+        // 3. VALIDATE EMAIL CONFIGURATION
+        // =====================================================
+
+        /*
+            Reject redemption before deducting points if the
+            owner email configuration is missing.
+
+            Temporary EmailJS failures after a successful
+            transaction are handled separately.
+        */
+
+        const resolvedOwnerEmail =
+            process.env.REWARD_OWNER_EMAIL?.replace(/^"|"$/g, "").trim() ||
+            "pritamdeb9123@gmail.com";
+
+        if (!isValidEmail(resolvedOwnerEmail)) {
+            throwControllerError(
+                "Reward redemption is temporarily unavailable",
+                503,
+                "INVALID_REWARD_OWNER_EMAIL"
+            );
+        }
+
+        const requiredEmailEnvironmentVariables = [
+
+            "MAIL_SENDER_SERVICE_ID",
+
+            "MAIL_SENDER_PUBLIC_KEY",
+
+            "MAIL_SENDER_PRIVATE_KEY",
+
+            "REWARD_REDEMPTION_TEMPLATE_ID"
+        ];
+
+        for (
+            const variableName
+            of requiredEmailEnvironmentVariables
+        ) {
+
+            if (
+                !isNonEmptyString(
+                    process.env[variableName]
+                )
+            ) {
+
+                console.error(
+                    "Missing reward email configuration:",
+                    variableName
+                );
+
+                throwControllerError(
+                    "Reward redemption is temporarily unavailable",
+                    503,
+                    "EMAIL_CONFIGURATION_MISSING"
+                );
+            }
+        }
+
+
+        // =====================================================
+        // 4. START MONGODB SESSION
+        // =====================================================
+
+        session = await mongoose.startSession();
+
+
+        // =====================================================
+        // 5. START TRANSACTION
+        // =====================================================
 
         await session.withTransaction(async () => {
 
-            // =====================================================
-            // 5. FETCH USER
-            // =====================================================
-
             /*
-                Fetch the user inside the transaction.
+                MongoDB may retry this callback.
 
-                We only select the fields needed for this operation.
+                Reset the result variables so they always
+                represent the current transaction attempt.
             */
 
-            const user = await UserModel.findById(
-                authenticatedUserId
-            )
-                .select("_id points")
-                .session(session)
-                .lean();
+            redemptionResult = null;
 
+            newBalance = null;
 
-            // User disappeared after authentication.
-            if (!user) {
-                const error = new Error(
-                    "AUTHENTICATED_USER_NOT_FOUND"
-                );
+            remainingStock = null;
 
-                error.code = "AUTHENTICATED_USER_NOT_FOUND";
-
-                throw error;
-            }
-
-
-            // =====================================================
-            // 6. USER POINTS VALIDATION
-            // =====================================================
-
-            /*
-                Valid points must be:
-
-                    finite
-                    integer
-                    >= 0
-            */
-
-            if (!Number.isFinite(user.points) || !Number.isInteger(user.points) || user.points < 0){
-                const error = new Error(
-                    "INVALID_USER_POINTS"
-                );
-
-                error.code = "INVALID_USER_POINTS";
-
-                throw error;
-            }
-
-
-            // =====================================================
-            // 7. FETCH REWARD
-            // =====================================================
-
-            const reward = await RewardModel.findById(
-                trimmedRewardId
-            )
-                .select(
-                    "title description pointsRequired voucherValue voucherProvider stock expiryDate status"
-                )
-                .session(session)
-                .lean();
-
-
-            // Reward does not exist.
-            if (!reward) {
-                const error = new Error(
-                    "REWARD_NOT_FOUND"
-                );
-
-                error.code = "REWARD_NOT_FOUND";
-
-                throw error;
-            }
-
-
-            // =====================================================
-            // 8. REWARD DATA VALIDATION
-            // =====================================================
-
-            // Reward ID validation.
-            if (!reward._id || !mongoose.Types.ObjectId.isValid(reward._id)){
-                const error = new Error(
-                    "INVALID_REWARD_DATA"
-                );
-
-                error.code = "INVALID_REWARD_DATA";
-
-                throw error;
-            }
-
-
-            // Title validation.
-            if (typeof reward.title !== "string" || reward.title.trim().length === 0){
-                const error = new Error(
-                    "INVALID_REWARD_DATA"
-                );
-
-                error.code = "INVALID_REWARD_DATA";
-
-                throw error;
-            }
-
-
-            // Description validation.
-            if (typeof reward.description !== "string" || reward.description.trim().length === 0){
-                const error = new Error(
-                    "INVALID_REWARD_DATA"
-                );
-
-                error.code = "INVALID_REWARD_DATA";
-
-                throw error;
-            }
-
-
-            // Voucher provider validation.
-            if (typeof reward.voucherProvider !== "string" || reward.voucherProvider.trim().length === 0){
-                const error = new Error(
-                    "INVALID_REWARD_DATA"
-                );
-
-                error.code = "INVALID_REWARD_DATA";
-
-                throw error;
-            }
-
-
-            // pointsRequired validation.
-            if (!Number.isFinite(reward.pointsRequired) || !Number.isInteger(reward.pointsRequired) || reward.pointsRequired < 1){
-                const error = new Error(
-                    "INVALID_REWARD_DATA"
-                );
-
-                error.code = "INVALID_REWARD_DATA";
-
-                throw error;
-            }
-
-
-            // voucherValue validation.
-            if (!Number.isFinite(reward.voucherValue) || reward.voucherValue < 0){
-                const error = new Error(
-                    "INVALID_REWARD_DATA"
-                );
-
-                error.code = "INVALID_REWARD_DATA";
-
-                throw error;
-            }
-
-
-            // Stock validation.
-            if (!Number.isFinite(reward.stock) || !Number.isInteger(reward.stock)){
-                const error = new Error(
-                    "INVALID_REWARD_STOCK"
-                );
-
-                error.code = "INVALID_REWARD_STOCK";
-
-                throw error;
-            }
-
-
-            // Negative stock is database corruption.
-            if (reward.stock < 0) {
-                const error = new Error(
-                    "INVALID_REWARD_STOCK"
-                );
-
-                error.code = "INVALID_REWARD_STOCK";
-
-                throw error;
-            }
-
-
-            // =====================================================
-            // 9. REWARD STATUS VALIDATION
-            // =====================================================
-
-            const validStatuses = [
-                "active",
-                "inactive",
-                "out_of_stock"
-            ];
-
-
-            // Invalid status in database.
-            if (!validStatuses.includes(reward.status)) {
-                const error = new Error(
-                    "INVALID_REWARD_STATUS"
-                );
-
-                error.code = "INVALID_REWARD_STATUS";
-
-                throw error;
-            }
-
-
-            // Inactive reward.
-            if (reward.status === "inactive") {
-                const error = new Error(
-                    "REWARD_UNAVAILABLE"
-                );
-
-                error.code = "REWARD_UNAVAILABLE";
-
-                throw error;
-            }
-
-
-            // Explicit out-of-stock status.
-            if (reward.status === "out_of_stock") {
-                const error = new Error(
-                    "REWARD_OUT_OF_STOCK"
-                );
-
-                error.code = "REWARD_OUT_OF_STOCK";
-
-                throw error;
-            }
-
-
-            // =====================================================
-            // 10. STOCK AVAILABILITY VALIDATION
-            // =====================================================
-
-            if (reward.stock === 0) {
-                const error = new Error(
-                    "REWARD_OUT_OF_STOCK"
-                );
-
-                error.code = "REWARD_OUT_OF_STOCK";
-
-                throw error;
-            }
-
-
-            // At this point stock must be > 0.
-            if (reward.stock <= 0) {
-                const error = new Error(
-                    "REWARD_OUT_OF_STOCK"
-                );
-
-                error.code = "REWARD_OUT_OF_STOCK";
-
-                throw error;
-            }
-
-
-            // =====================================================
-            // 11. REWARD EXPIRY VALIDATION
-            // =====================================================
+            userName = null;
 
             const currentTime = new Date();
 
 
-            /*
-                null expiryDate means the reward does not expire.
-            */
+            // =================================================
+            // 6. FETCH AUTHENTICATED USER
+            // =================================================
 
-            if (reward.expiryDate !== null) {
+            const user = await UserModel
+                .findById(authenticatedUserId)
+                .select("_id name email points")
+                .session(session)
+                .lean();
 
-                const expiryTime = new Date(
-                    reward.expiryDate
+            if (!user) {
+
+                throwControllerError(
+                    "User no longer exists",
+                    401,
+                    "AUTHENTICATED_USER_NOT_FOUND"
                 );
-
-
-                // Invalid expiry date.
-                if (Number.isNaN(expiryTime.getTime())) {
-                    const error = new Error(
-                        "INVALID_REWARD_EXPIRY"
-                    );
-
-                    error.code = "INVALID_REWARD_EXPIRY";
-
-                    throw error;
-                }
-
-
-                // Expired or exactly at expiry time.
-                if (expiryTime <= currentTime) {
-                    const error = new Error(
-                        "REWARD_EXPIRED"
-                    );
-
-                    error.code = "REWARD_EXPIRED";
-
-                    throw error;
-                }
             }
 
 
-            // =====================================================
-            // 12. USER POINTS VS REWARD COST
-            // =====================================================
+            // =================================================
+            // 7. VALIDATE USER'S REGISTERED EMAIL
+            // =================================================
 
             /*
-                Exact points:
+                The delivery email must come directly from
+                the authenticated user's database document.
 
-                    user.points === reward.pointsRequired
-                    -> allowed
+                Never accept the delivery email from:
 
-                More points:
-
-                    user.points > reward.pointsRequired
-                    -> allowed
-
-                Fewer points:
-
-                    user.points < reward.pointsRequired
-                    -> rejected
+                    req.body
+                    req.query
+                    req.params
+                    frontend localStorage
             */
+
+            if (!isValidEmail(user.email)) {
+
+                throwControllerError(
+                    "Your registered email address is invalid",
+                    400,
+                    "INVALID_USER_EMAIL"
+                );
+            }
+
+            const deliveryEmail =
+                user.email.trim().toLowerCase();
+
+            userName = isNonEmptyString(user.name)
+
+                ? user.name.trim()
+
+                : "ConnectSpherr User";
+
+
+            // =================================================
+            // 8. VALIDATE USER POINTS
+            // =================================================
+
+            if (!isValidInteger(user.points, 0)) {
+
+                throwControllerError(
+                    "Invalid user points data",
+                    500,
+                    "INVALID_USER_POINTS"
+                );
+            }
+
+
+            // =================================================
+            // 9. FETCH REWARD
+            // =================================================
+
+            const reward = await RewardModel
+                .findById(rewardId)
+                .select(REWARD_SELECT)
+                .session(session)
+                .lean();
+
+            if (!reward) {
+
+                throwControllerError(
+                    "Reward not found",
+                    404,
+                    "REWARD_NOT_FOUND"
+                );
+            }
+
+
+            // =================================================
+            // 10. VALIDATE REWARD DATABASE DATA
+            // =================================================
+
+            validateRewardData(reward);
+
+
+            // =================================================
+            // 11. VALIDATE REWARD AVAILABILITY
+            // =================================================
+
+            validateRewardAvailability(
+                reward,
+                currentTime
+            );
+
+
+            // =================================================
+            // 12. VALIDATE SUFFICIENT POINTS
+            // =================================================
 
             if (user.points < reward.pointsRequired) {
-                const error = new Error(
+
+                throwControllerError(
+                    "Insufficient points to redeem this reward",
+                    400,
                     "INSUFFICIENT_POINTS"
                 );
-
-                error.code = "INSUFFICIENT_POINTS";
-
-                throw error;
             }
 
 
-            // =====================================================
+            // =================================================
             // 13. ATOMIC USER POINT DEDUCTION
-            // =====================================================
+            // =================================================
 
             /*
-                This is intentionally an atomic conditional update.
-
-                The condition:
-
-                    points >= reward.pointsRequired
-
-                guarantees that the user's balance cannot become
-                negative due to concurrent redemption requests.
+                The conditional update prevents the user's
+                points from becoming negative during concurrent
+                redemption requests.
             */
 
             const userUpdateResult =
                 await UserModel.updateOne(
+
                     {
+
                         _id: authenticatedUserId,
 
-                        // Critical concurrency protection.
                         points: {
+
                             $gte: reward.pointsRequired
                         }
                     },
+
                     {
+
                         $inc: {
+
                             points: -reward.pointsRequired
                         }
                     },
+
                     {
+
                         session
                     }
                 );
 
-
-            // User update failed.
             if (userUpdateResult.modifiedCount !== 1) {
 
-                const error = new Error(
+                throwControllerError(
+                    "User points changed. Please try again",
+                    409,
                     "USER_POINTS_UPDATE_FAILED"
                 );
-
-                error.code = "USER_POINTS_UPDATE_FAILED";
-
-                throw error;
             }
 
 
-            // Calculate the new balance.
-            newBalance = user.points - reward.pointsRequired;
+            // Calculate updated user balance.
 
+            newBalance =
+                user.points - reward.pointsRequired;
 
-            // Defensive check.
-            if (!Number.isInteger(newBalance) || newBalance < 0){
-                const error = new Error("INVALID_NEW_BALANCE");
-                error.code = "INVALID_NEW_BALANCE";
-                throw error;
+            if (!isValidInteger(newBalance, 0)) {
+
+                throwControllerError(
+                    "Invalid updated points balance",
+                    500,
+                    "INVALID_NEW_BALANCE"
+                );
             }
 
 
-            // =====================================================
-            // 14. ATOMIC REWARD STOCK DEDUCTION
-            // =====================================================
+            // =================================================
+            // 14. CALCULATE REMAINING REWARD STOCK
+            // =================================================
+
+            remainingStock = reward.stock - 1;
+
+            if (!isValidInteger(remainingStock, 0)) {
+
+                throwControllerError(
+                    "Invalid remaining reward stock",
+                    500,
+                    "INVALID_REMAINING_STOCK"
+                );
+            }
+
+
+            // =================================================
+            // 15. DETERMINE UPDATED REWARD STATUS
+            // =================================================
+
+            const updatedRewardStatus =
+
+                remainingStock === 0
+
+                    ? "out_of_stock"
+
+                    : "active";
+
+
+            // =================================================
+            // 16. ATOMIC REWARD STOCK DEDUCTION
+            // =================================================
 
             /*
-                Critical concurrency protection:
+                RewardModel's pre("save") middleware does not
+                execute when using updateOne().
 
-                    stock > 0
-
-                and:
-
-                    stock = stock - 1
-
-                happen as one database operation.
-
-                Therefore two users cannot successfully consume
-                the same final stock.
+                Therefore, update the reward status explicitly
+                when deducting stock.
             */
 
-            const rewardUpdateResult = await RewardModel.updateOne({
+            const rewardUpdateResult =
+                await RewardModel.updateOne(
+
+                    {
+
                         _id: reward._id,
-                        // Critical concurrency protection.
+
                         stock: {
+
                             $gt: 0
                         },
-                        status: "active"
+
+                        status: "active",
+
+                        $or: [
+
+                            {
+                                expiryDate: null
+                            },
+
+                            {
+                                expiryDate: {
+
+                                    $gt: new Date()
+                                }
+                            }
+                        ]
                     },
+
                     {
+
                         $inc: {
+
                             stock: -1
+                        },
+
+                        $set: {
+
+                            status: updatedRewardStatus
                         }
                     },
+
                     {
-                        session
+
+                        session,
+
+                        runValidators: true
                     }
                 );
 
-
-            // Reward stock update failed.
             if (rewardUpdateResult.modifiedCount !== 1) {
-                const error = new Error("REWARD_STOCK_UPDATE_FAILED");
-                error.code = "REWARD_STOCK_UPDATE_FAILED";
-                throw error;
+
+                throwControllerError(
+                    "Reward stock is no longer available",
+                    409,
+                    "REWARD_STOCK_UPDATE_FAILED"
+                );
             }
 
 
-            // Calculate remaining stock.
-            remainingStock = reward.stock - 1;
-
-
-            // Defensive check.
-            if (!Number.isInteger(remainingStock) || remainingStock < 0){
-                const error = new Error("INVALID_REMAINING_STOCK");
-                error.code = "INVALID_REMAINING_STOCK";
-                throw error;
-            }
-
-
-            // =====================================================
-            // 15. CREATE REDEMPTION DOCUMENT
-            // =====================================================
+            // =================================================
+            // 17. CREATE PENDING REDEMPTION DOCUMENT
+            // =================================================
 
             /*
-                Store a snapshot of important reward information.
+                Store reward information as a snapshot.
 
-                This is important because the Reward document can
-                change later.
-
-                For example:
-
-                    Reward title today:
-                    "Amazon ₹500 Voucher"
-
-                    Reward title later:
-                    "Amazon ₹1000 Voucher"
-
-                Historical redemption should still show what the
-                user actually redeemed.
+                Store the user's registered email so the correct
+                delivery address remains available even if the
+                user changes their profile later.
             */
 
             const redemptionDocuments =
                 await RewardRedemptionModel.create(
+
                     [
+
                         {
+
                             userId: authenticatedUserId,
 
                             rewardId: reward._id,
 
                             rewardTitle: reward.title,
 
-                            pointsSpent:
-                                reward.pointsRequired,
+                            pointsSpent: reward.pointsRequired,
 
-                            voucherValue:
-                                reward.voucherValue,
+                            voucherValue: reward.voucherValue,
 
-                            voucherProvider:
-                                reward.voucherProvider,
+                            voucherProvider: reward.voucherProvider,
 
-                            /*
-                                Voucher code can be assigned later
-                                if your system integrates with an
-                                external voucher provider.
-                            */
+                            // Voucher code will be sent manually.
+
                             voucherCode: null,
 
-                            status: "completed",
+                            // Registered email snapshot.
 
-                            redeemedAt: currentTime
+                            deliveryEmail: deliveryEmail,
+
+                            // Actual reward fulfilment status.
+
+                            status: "pending",
+
+                            // Owner email processing status.
+
+                            ownerEmailStatus: "pending",
+
+                            ownerEmailSentAt: null,
+
+                            ownerEmailAttempts: 0,
+
+                            redeemedAt: currentTime,
+
+                            completedAt: null
                         }
                     ],
+
                     {
+
                         session
                     }
                 );
 
 
-            // Ensure redemption document was created.
-            if (!Array.isArray(redemptionDocuments) || redemptionDocuments.length !== 1){
-                const error = new Error("REDEMPTION_CREATION_FAILED");
-                error.code = "REDEMPTION_CREATION_FAILED";
-                throw error;
+            // =================================================
+            // 18. VALIDATE CREATED REDEMPTION
+            // =================================================
+
+            if (
+                !Array.isArray(redemptionDocuments) ||
+                redemptionDocuments.length !== 1
+            ) {
+
+                throwControllerError(
+                    "Reward redemption creation failed",
+                    500,
+                    "REDEMPTION_CREATION_FAILED"
+                );
             }
 
-            const redemption = redemptionDocuments[0];
-            if (!redemption || !redemption._id) {
-                const error = new Error("REDEMPTION_CREATION_FAILED");
-                error.code = "REDEMPTION_CREATION_FAILED";
-                throw error;
+            const redemption =
+                redemptionDocuments[0];
+
+            if (
+                !redemption ||
+                !isValidObjectId(redemption._id)
+            ) {
+
+                throwControllerError(
+                    "Reward redemption creation failed",
+                    500,
+                    "REDEMPTION_CREATION_FAILED"
+                );
             }
 
+            validateRedemptionData(
+                redemption,
+                authenticatedUserId
+            );
 
-            // =====================================================
-            // 16. CREATE POINT TRANSACTION
-            // =====================================================
+
+            // =================================================
+            // 19. CREATE POINT TRANSACTION
+            // =================================================
 
             /*
-                points are stored as positive numbers.
+                Every successful points deduction must have
+                a corresponding PointTransaction document.
 
-                type = "spent"
-
-                tells us that these points were deducted.
+                If this operation fails, the entire MongoDB
+                transaction must be rolled back.
             */
 
-            const pointTransactionDocuments = await PointTransactionModel.create(
+            const pointTransactionDocuments =
+                await PointTransactionModel.create(
+
                     [
+
                         {
+
                             userId: authenticatedUserId,
 
                             type: "spent",
 
-                            points:
-                                reward.pointsRequired,
+                            points: reward.pointsRequired,
 
-                            balanceAfter:
-                                newBalance,
+                            balanceAfter: newBalance,
 
                             activityId: null,
 
-                            rewardId:
-                                reward._id,
+                            rewardId: reward._id,
 
-                            redemptionId:
-                                redemption._id,
+                            redemptionId: redemption._id,
 
                             description:
                                 `Redeemed reward: ${reward.title}`,
@@ -1303,1483 +1961,935 @@ async function redeemRewardHandler(req, res) {
                             createdAt: currentTime
                         }
                     ],
+
                     {
+
                         session
                     }
                 );
 
 
-            // Ensure point transaction was created.
-            if (!Array.isArray(pointTransactionDocuments) || pointTransactionDocuments.length !== 1){
-                const error = new Error(
+            // =================================================
+            // 20. VALIDATE POINT TRANSACTION CREATION
+            // =================================================
+
+            if (
+                !Array.isArray(pointTransactionDocuments) ||
+                pointTransactionDocuments.length !== 1
+            ) {
+
+                throwControllerError(
+                    "Point transaction creation failed",
+                    500,
                     "POINT_TRANSACTION_CREATION_FAILED"
                 );
-
-                error.code =
-                    "POINT_TRANSACTION_CREATION_FAILED";
-
-                throw error;
             }
-
 
             const pointTransaction =
                 pointTransactionDocuments[0];
 
-
             if (
                 !pointTransaction ||
-                !pointTransaction._id
+                !isValidObjectId(pointTransaction._id)
             ) {
 
-                const error = new Error(
+                throwControllerError(
+                    "Point transaction creation failed",
+                    500,
                     "POINT_TRANSACTION_CREATION_FAILED"
                 );
-
-                error.code =
-                    "POINT_TRANSACTION_CREATION_FAILED";
-
-                throw error;
             }
 
-
-            // =====================================================
-            // 17. PREPARE SUCCESS RESPONSE
-            // =====================================================
-
-            redemptionResult = redemption;
-        });
+            validatePointTransaction(
+                pointTransaction,
+                authenticatedUserId
+            );
 
 
-        // =========================================================
-        // 18. SUCCESS RESPONSE
-        // =========================================================
+            // =================================================
+            // 21. STORE TRANSACTION RESULT
+            // =================================================
 
-        return res.status(201).json({
-            message: "Reward redeemed successfully",
-            status: "success",
+            redemptionResult = redemption.toObject();
 
-            data: {
-                redemption: {
-                    _id: redemptionResult._id,
+        }, {
 
-                    rewardId:
-                        redemptionResult.rewardId,
+            readPreference: "primary",
 
-                    rewardTitle:
-                        redemptionResult.rewardTitle,
+            readConcern: {
 
-                    pointsSpent:
-                        redemptionResult.pointsSpent,
+                level: "snapshot"
+            },
 
-                    voucherValue:
-                        redemptionResult.voucherValue,
+            writeConcern: {
 
-                    voucherProvider:
-                        redemptionResult.voucherProvider,
-
-                    voucherCode:
-                        redemptionResult.voucherCode,
-
-                    status:
-                        redemptionResult.status,
-
-                    redeemedAt:
-                        redemptionResult.redeemedAt
-                },
-
-                points: {
-                    pointsSpent:
-                        redemptionResult.pointsSpent,
-
-                    balanceAfter:
-                        newBalance
-                },
-
-                reward: {
-                    remainingStock:
-                        remainingStock
-                }
+                w: "majority"
             }
         });
 
-    } catch (err) {
 
-        // =========================================================
-        // 19. BUSINESS ERROR RESPONSES
-        // =========================================================
+    } catch (error) {
 
-        console.error("Redeem reward error:",err);
-
-
-        // Authenticated user was deleted.
-        if (err.code === "AUTHENTICATED_USER_NOT_FOUND"){
-            return res.status(401).json({
-                message: "User no longer exists",
-                status: "Failure"
-            });
-        }
-
-
-        // Reward does not exist.
-        if (err.code === "REWARD_NOT_FOUND"){
-            return res.status(404).json({
-                message: "Reward not found",
-                status: "Failure"
-            });
-        }
-
-
-        // Reward inactive.
-        if (err.code === "REWARD_UNAVAILABLE"){
-            return res.status(404).json({
-                message: "Reward is not available",
-                status: "Failure"
-            });
-        }
-
-
-        // Reward out of stock.
-        if (err.code === "REWARD_OUT_OF_STOCK"){
-            return res.status(404).json({
-                message: "Reward is out of stock",
-                status: "Failure"
-            });
-        }
-
-
-        // Reward expired.
-        if (err.code === "REWARD_EXPIRED"){
-            return res.status(404).json({
-                message: "Reward has expired",
-                status: "Failure"
-            });
-        }
-
-
-        // User doesn't have enough points.
-        if (err.code === "INSUFFICIENT_POINTS"){
-            return res.status(400).json({
-                message: "Insufficient points to redeem this reward",
-                status: "Failure"
-            });
-        }
-
-
-        // Invalid user points.
-        if (err.code === "INVALID_USER_POINTS"){
-            return res.status(500).json({
-                message: "Invalid user points data",
-                status: "Failure"
-            });
-        }
-
-
-        // Invalid reward data.
-        if (err.code === "INVALID_REWARD_DATA"){
-            return res.status(500).json({
-                message: "Invalid reward data",
-                status: "Failure"
-            });
-        }
-
-
-        // Invalid reward stock.
-        if (err.code === "INVALID_REWARD_STOCK"){
-            return res.status(500).json({
-                message: "Invalid reward stock data",
-                status: "Failure"
-            });
-        }
-
-
-        // Invalid reward status.
-        if (err.code === "INVALID_REWARD_STATUS"){
-            return res.status(500).json({
-                message: "Invalid reward status data",
-                status: "Failure"
-            });
-        }
-
-
-        // Invalid expiry data.
-        if (err.code === "INVALID_REWARD_EXPIRY"){
-            return res.status(500).json({
-                message: "Invalid reward expiry data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 20. CONCURRENCY / ATOMIC UPDATE FAILURES
-        // =========================================================
+        // =====================================================
+        // 22. TRANSACTION ERROR HANDLING
+        // =====================================================
 
         /*
-            If another user consumed the final stock before this
-            transaction could update it, the transaction fails and
-            MongoDB rolls back the user's point deduction as well.
+            If any operation inside withTransaction() fails,
+            MongoDB aborts the transaction.
+
+            Points deduction, stock deduction, redemption creation
+            and point transaction creation are rolled back together.
+
+            An unresolved commit result is a special case:
+            the client should verify its history before retrying.
         */
 
-        if (err.code === "REWARD_STOCK_UPDATE_FAILED"){
-            return res.status(409).json({
-                message: "Reward stock is no longer available",
+        if (
+            typeof error.hasErrorLabel === "function" &&
+            error.hasErrorLabel(
+                "UnknownTransactionCommitResult"
+            )
+        ) {
+
+            console.error(
+                "Reward transaction commit result is uncertain:",
+                error
+            );
+
+            return res.status(503).json({
+
+                message:
+                    "Redemption result could not be confirmed. " +
+                    "Please check your redemption history before retrying.",
+
                 status: "Failure"
             });
         }
 
-
-        /*
-            If the user's points changed between validation and
-            the atomic update, the conditional update fails.
-
-            The transaction is rolled back.
-        */
-
-        if (err.code === "USER_POINTS_UPDATE_FAILED"){
-            return res.status(409).json({
-                message: "User points changed. Please try again",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 21. DATABASE / TRANSACTION FAILURE
-        // =========================================================
-
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
+        return handleControllerError(
+            res,
+            error,
+            "redeemRewardHandler"
+        );
 
     } finally {
 
-        // =========================================================
-        // 22. ALWAYS CLOSE SESSION
-        // =========================================================
+        // =====================================================
+        // 23. ALWAYS CLOSE MONGODB SESSION
+        // =====================================================
 
-        await session.endSession();
+        if (session) {
+
+            try {
+
+                await session.endSession();
+
+            } catch (sessionError) {
+
+                console.error(
+                    "Reward redemption session cleanup failed:",
+                    sessionError
+                );
+            }
+        }
     }
+
+
+    // =========================================================
+    // 24. VERIFY COMMITTED REDEMPTION RESULT
+    // =========================================================
+
+    if (
+        !redemptionResult ||
+        !isValidObjectId(redemptionResult._id)
+    ) {
+
+        console.error(
+            "Missing redemption result after transaction"
+        );
+
+        return res.status(500).json({
+
+            message:
+                "Redemption result could not be confirmed. " +
+                "Please check your redemption history.",
+
+            status: "Failure"
+        });
+    }
+
+
+    // =========================================================
+    // 25. SEND OWNER EMAIL AFTER TRANSACTION COMMIT
+    // =========================================================
+
+    /*
+        At this point:
+
+            User points have been deducted.
+            Reward stock has been deducted.
+            Reward redemption has been created.
+            Point transaction has been created.
+
+        EmailJS is an external service and cannot participate
+        in the MongoDB transaction.
+
+        Therefore, email failure must never incorrectly report
+        the committed redemption as unsuccessful.
+    */
+
+    let notificationResult = {
+
+        ownerEmailStatus: "pending",
+
+        ownerEmailSentAt: null
+    };
+
+    try {
+
+        notificationResult =
+            await notifyRewardOwner(
+                redemptionResult,
+                userName
+            );
+
+    } catch (notificationError) {
+
+        console.error(
+            "Unexpected reward notification error:",
+            redemptionResult._id.toString(),
+            notificationError
+        );
+
+        /*
+            The redemption remains pending.
+
+            The owner must process or retry this notification
+            separately without deducting points again.
+        */
+    }
+
+
+    // =========================================================
+    // 26. PREPARE SUCCESS MESSAGE
+    // =========================================================
+
+    const ownerEmailAccepted =
+
+        notificationResult.ownerEmailStatus === "sent";
+
+    const responseMessage = ownerEmailAccepted
+
+        ? "Reward redemption request submitted successfully"
+
+        : "Reward redemption request saved successfully. " +
+          "Owner notification is awaiting processing.";
+
+
+    // =========================================================
+    // 27. RETURN SUCCESS RESPONSE
+    // =========================================================
+
+    return res.status(201).json({
+
+        message: responseMessage,
+
+        status: "success",
+
+        data: {
+
+            redemption: prepareRedemptionResponse(
+                redemptionResult
+            ),
+
+            points: {
+
+                pointsSpent: redemptionResult.pointsSpent,
+
+                balanceAfter: newBalance
+            },
+
+            reward: {
+
+                remainingStock: remainingStock
+            },
+
+            notification: {
+
+                ownerEmailStatus:
+                    notificationResult.ownerEmailStatus
+            }
+        }
+    });
 }
+
+
+// =============================================================
+// 6. GET AUTHENTICATED USER'S REDEMPTION HISTORY
+// =============================================================
 
 async function getMyRedemptionsHandler(req, res) {
 
     try {
 
-        // =========================================================
-        // 1. AUTHENTICATION VALIDATION
-        // =========================================================
+        // =====================================================
+        // AUTHENTICATION VALIDATION
+        // =====================================================
 
-        // protectedRouteMiddleware should normally guarantee req.user.
-        // Still validate it here as defense-in-depth.
-        if (!req.user || !req.user._id) {
-
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
-        }
+        const authenticatedUserId =
+            getAuthenticatedUserId(req);
 
 
-        const authenticatedUserId = req.user._id;
+        // =====================================================
+        // VERIFY USER STILL EXISTS
+        // =====================================================
+
+        await verifyUserExists(
+            authenticatedUserId
+        );
 
 
-        // Validate authenticated user's ObjectId
-        if (!mongoose.Types.ObjectId.isValid(authenticatedUserId)) {
+        // =====================================================
+        // FETCH ONLY CURRENT USER'S REDEMPTIONS
+        // =====================================================
 
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
-        }
+        const redemptions =
+            await RewardRedemptionModel.find({
 
-
-        // =========================================================
-        // 2. VERIFY USER STILL EXISTS
-        // =========================================================
-
-        // Do not blindly trust req.user.
-        // Re-check the database so a deleted user cannot continue
-        // accessing redemption history.
-        const user = await UserModel
-            .findById(authenticatedUserId)
-            .select("_id")
-            .lean();
-
-
-        if (!user) {
-
-            return res.status(401).json({
-                message: "User no longer exists",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 3. FETCH ONLY CURRENT USER'S REDEMPTIONS
-        // =========================================================
-
-        /*
-            IMPORTANT SECURITY RULE:
-
-            The user ID comes ONLY from the authenticated JWT /
-            protectedRouteMiddleware.
-
-            Never use:
-                req.query.userId
-                req.params.userId
-                req.body.userId
-
-            This prevents users from requesting another user's
-            redemption history.
-        */
-
-        const redemptions = await RewardRedemptionModel
-            .find({
                 userId: authenticatedUserId
             })
-            .select(
-                "_id " +
-                "userId " +
-                "rewardId " +
-                "rewardTitle " +
-                "pointsSpent " +
-                "voucherValue " +
-                "voucherProvider " +
-                "voucherCode " +
-                "status " +
-                "redeemedAt"
-            )
-            .sort({
-                redeemedAt: -1,
-                _id: -1
-            })
-            .lean();
+
+                /*
+                    voucherCode is intentionally excluded.
+
+                    Voucher codes must never be returned
+                    to the frontend.
+                */
+
+                .select(REDEMPTION_SELECT)
+
+                .sort({
+
+                    redeemedAt: -1,
+
+                    _id: -1
+                })
+
+                .lean();
 
 
-        // =========================================================
-        // 4. DEFENSIVE VALIDATION OF DATABASE RESULTS
-        // =========================================================
+        // =====================================================
+        // VALIDATE QUERY RESULT
+        // =====================================================
 
         if (!Array.isArray(redemptions)) {
 
-            console.error(
-                "Invalid redemption query result for user:",
-                authenticatedUserId
+            throwControllerError(
+                "Invalid redemption data",
+                500
             );
-
-            return res.status(500).json({
-                message: "Invalid redemption data",
-                status: "Failure"
-            });
         }
 
+
+        // =====================================================
+        // VALIDATE AND PREPARE REDEMPTIONS
+        // =====================================================
+
+        const responseData = [];
 
         for (const redemption of redemptions) {
 
-            // -----------------------------------------------------
-            // Redemption object validation
-            // -----------------------------------------------------
+            validateRedemptionData(
+                redemption,
+                authenticatedUserId
+            );
 
-            if (
-                !redemption ||
-                typeof redemption !== "object" ||
-                !redemption._id
-            ) {
+            responseData.push(
 
-                console.error(
-                    "Malformed redemption document:",
+                prepareRedemptionResponse(
                     redemption
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Redemption ID validation
-            // -----------------------------------------------------
-
-            if (!mongoose.Types.ObjectId.isValid(redemption._id)) {
-
-                console.error(
-                    "Invalid redemption ID:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Ownership validation
-            // -----------------------------------------------------
-
-            if (
-                !redemption.userId ||
-                !mongoose.Types.ObjectId.isValid(redemption.userId)
-            ) {
-
-                console.error(
-                    "Invalid redemption userId:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption data",
-                    status: "Failure"
-                });
-            }
-
-
-            if (
-                redemption.userId.toString() !==
-                authenticatedUserId.toString()
-            ) {
-
-                console.error(
-                    "Ownership violation detected for redemption:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption ownership data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Reward ID validation
-            // -----------------------------------------------------
-
-            if (
-                redemption.rewardId !== null &&
-                redemption.rewardId !== undefined &&
-                !mongoose.Types.ObjectId.isValid(
-                    redemption.rewardId
                 )
-            ) {
-
-                console.error(
-                    "Invalid rewardId in redemption:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption reward data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Reward snapshot validation
-            // -----------------------------------------------------
-
-            if (
-                typeof redemption.rewardTitle !== "string" ||
-                redemption.rewardTitle.trim().length === 0
-            ) {
-
-                console.error(
-                    "Invalid reward title snapshot:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption reward data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Points validation
-            // -----------------------------------------------------
-
-            if (
-                !Number.isFinite(redemption.pointsSpent) ||
-                !Number.isInteger(redemption.pointsSpent) ||
-                redemption.pointsSpent < 1
-            ) {
-
-                console.error(
-                    "Invalid pointsSpent:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption points data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Voucher value validation
-            // -----------------------------------------------------
-
-            if (
-                !Number.isFinite(redemption.voucherValue) ||
-                redemption.voucherValue < 0
-            ) {
-
-                console.error(
-                    "Invalid voucherValue:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption voucher data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Voucher provider validation
-            // -----------------------------------------------------
-
-            if (
-                typeof redemption.voucherProvider !== "string" ||
-                redemption.voucherProvider.trim().length === 0
-            ) {
-
-                console.error(
-                    "Invalid voucherProvider:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption voucher data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // Status validation
-            // -----------------------------------------------------
-
-            const allowedStatuses = [
-                "pending",
-                "completed",
-                "cancelled"
-            ];
-
-            if (!allowedStatuses.includes(redemption.status)) {
-
-                console.error(
-                    "Invalid redemption status:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption status data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // redeemedAt validation
-            // -----------------------------------------------------
-
-            if (
-                !redemption.redeemedAt ||
-                Number.isNaN(
-                    new Date(redemption.redeemedAt).getTime()
-                )
-            ) {
-
-                console.error(
-                    "Invalid redeemedAt:",
-                    redemption._id
-                );
-
-                return res.status(500).json({
-                    message: "Invalid redemption date data",
-                    status: "Failure"
-                });
-            }
-
-
-            // -----------------------------------------------------
-            // voucherCode validation
-            // -----------------------------------------------------
-
-            if (redemption.voucherCode !== null && redemption.voucherCode !== undefined && typeof redemption.voucherCode !== "string"){
-                // console.error("Invalid voucherCode:",redemption._id);
-                return res.status(500).json({
-                    message: "Invalid redemption voucher code",
-                    status: "Failure"
-                });
-            }
+            );
         }
 
 
-        // =========================================================
-        // 5. REMOVE INTERNAL OWNERSHIP FIELD FROM RESPONSE
-        // =========================================================
-
-        /*
-            userId was selected above so that we could perform
-            defense-in-depth ownership validation.
-
-            It does not need to be exposed in the response because
-            this endpoint is already scoped to the authenticated user.
-        */
-
-        const responseData = redemptions.map((redemption) => {
-
-            const {
-                userId,
-                ...safeRedemption
-            } = redemption;
-
-            return safeRedemption;
-        });
-
-
-        // =========================================================
-        // 6. SUCCESS RESPONSE
-        // =========================================================
+        // =====================================================
+        // SUCCESS RESPONSE
+        // =====================================================
 
         return res.status(200).json({
+
             message: "Redemption history fetched successfully",
+
             status: "success",
+
             count: responseData.length,
+
             data: responseData
         });
 
+    } catch (error) {
 
-    } catch (err) {
-
-        // =========================================================
-        // 7. DATABASE / UNEXPECTED ERROR
-        // =========================================================
-
-        console.error(
-            "getMyRedemptionsHandler error:",
-            err
+        return handleControllerError(
+            res,
+            error,
+            "getMyRedemptionsHandler"
         );
-
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
     }
 }
+
+
+// =============================================================
+// 7. GET SINGLE USER REDEMPTION
+// =============================================================
 
 async function getMyRedemptionHandler(req, res) {
 
     try {
 
-        // =========================================================
-        // 1. AUTHENTICATION VALIDATION
-        // =========================================================
+        // =====================================================
+        // AUTHENTICATION VALIDATION
+        // =====================================================
+
+        const authenticatedUserId =
+            getAuthenticatedUserId(req);
+
+
+        // =====================================================
+        // VERIFY USER STILL EXISTS
+        // =====================================================
+
+        await verifyUserExists(
+            authenticatedUserId
+        );
+
+
+        // =====================================================
+        // REDEMPTION ID VALIDATION
+        // =====================================================
+
+        const redemptionId = validateRequestId(
+
+            req.params?.redemptionId,
+
+            "Redemption ID"
+        );
+
+
+        // =====================================================
+        // FETCH REDEMPTION WITH OWNERSHIP ENFORCEMENT
+        // =====================================================
 
         /*
-            protectedRouteMiddleware should already authenticate
-            the request and attach the authenticated user to:
+            Query using both:
 
-                req.user
+                redemption ID
+                authenticated user ID
 
-            This additional validation acts as defense-in-depth.
+            A user must never access another user's redemption.
         */
 
-        if (!req.user || !req.user._id) {
+        const redemption =
+            await RewardRedemptionModel.findOne({
 
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
-        }
+                _id: redemptionId,
 
-
-        const authenticatedUserId = req.user._id;
-
-
-        // Validate authenticated user's ObjectId
-        if (!mongoose.Types.ObjectId.isValid(authenticatedUserId)) {
-
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 2. VERIFY USER STILL EXISTS
-        // =========================================================
-
-        /*
-            Do not blindly trust req.user.
-
-            Re-checking the database ensures that a user deleted
-            after authentication cannot continue accessing data.
-        */
-
-        const user = await UserModel
-            .findById(authenticatedUserId)
-            .select("_id")
-            .lean();
-
-
-        if (!user) {
-
-            return res.status(401).json({
-                message: "User no longer exists",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 3. REDEMPTION ID VALIDATION
-        // =========================================================
-
-        const redemptionId = req.params?.redemptionId;
-
-
-        // Missing redemption ID
-        if (redemptionId === undefined || redemptionId === null) {
-
-            return res.status(400).json({
-                message: "Redemption ID is required",
-                status: "Failure"
-            });
-        }
-
-
-        // Empty redemption ID
-        if (
-            typeof redemptionId !== "string" ||
-            redemptionId.trim().length === 0
-        ) {
-
-            return res.status(400).json({
-                message: "Redemption ID cannot be empty",
-                status: "Failure"
-            });
-        }
-
-
-        const trimmedRedemptionId = redemptionId.trim();
-
-
-        // Invalid MongoDB ObjectId
-        if (!mongoose.Types.ObjectId.isValid(trimmedRedemptionId)) {
-
-            return res.status(400).json({
-                message: "Invalid redemption ID",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 4. FETCH REDEMPTION WITH OWNERSHIP ENFORCEMENT
-        // =========================================================
-
-        /*
-            IMPORTANT SECURITY RULE:
-
-            We query using BOTH:
-
-                _id
-                userId
-
-            This means the authenticated user can only retrieve
-            a redemption that belongs to them.
-
-            We do NOT accept:
-                req.body.userId
-                req.query.userId
-                req.params.userId
-        */
-
-        const redemption = await RewardRedemptionModel
-            .findOne({
-                _id: trimmedRedemptionId,
                 userId: authenticatedUserId
             })
-            .select(
-                "_id " +
-                "userId " +
-                "rewardId " +
-                "rewardTitle " +
-                "pointsSpent " +
-                "voucherValue " +
-                "voucherProvider " +
-                "voucherCode " +
-                "status " +
-                "redeemedAt"
-            )
-            .lean();
+
+                .select(REDEMPTION_SELECT)
+
+                .lean();
 
 
-        // =========================================================
-        // 5. NOT FOUND / OWNERSHIP FAILURE
-        // =========================================================
-
-        /*
-            We intentionally return the same 404 response when:
-
-            1. Redemption does not exist
-            2. Redemption exists but belongs to another user
-
-            This prevents ID enumeration / information leakage.
-        */
+        // =====================================================
+        // NOT FOUND / OWNERSHIP FAILURE
+        // =====================================================
 
         if (!redemption) {
 
-            return res.status(404).json({
-                message: "Redemption not found",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 6. DEFENSIVE OWNERSHIP VALIDATION
-        // =========================================================
-
-        /*
-            The database query already enforced ownership.
-
-            This additional check protects against unexpected
-            application/data-layer behavior.
-        */
-
-        if (
-            !redemption.userId ||
-            !mongoose.Types.ObjectId.isValid(redemption.userId)
-        ) {
-
-            console.error(
-                "Invalid userId in redemption:",
-                redemption._id
+            throwControllerError(
+                "Redemption not found",
+                404,
+                "REDEMPTION_NOT_FOUND"
             );
-
-            return res.status(500).json({
-                message: "Invalid redemption ownership data",
-                status: "Failure"
-            });
         }
 
 
-        if (
-            redemption.userId.toString() !==
-            authenticatedUserId.toString()
-        ) {
+        // =====================================================
+        // VALIDATE REDEMPTION
+        // =====================================================
 
-            console.error(
-                "Redemption ownership mismatch:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption ownership data",
-                status: "Failure"
-            });
-        }
+        validateRedemptionData(
+            redemption,
+            authenticatedUserId
+        );
 
 
-        // =========================================================
-        // 7. REDEMPTION ID VALIDATION
-        // =========================================================
+        // =====================================================
+        // PREPARE SAFE RESPONSE
+        // =====================================================
 
-        if (
-            !redemption._id ||
-            !mongoose.Types.ObjectId.isValid(redemption._id)
-        ) {
-
-            console.error(
-                "Invalid redemption _id:",
+        const responseData =
+            prepareRedemptionResponse(
                 redemption
             );
 
-            return res.status(500).json({
-                message: "Invalid redemption data",
-                status: "Failure"
-            });
-        }
 
-
-        // =========================================================
-        // 8. REWARD ID VALIDATION
-        // =========================================================
-
-        /*
-            rewardId can technically become unavailable because the
-            Reward document may have been deleted.
-
-            The redemption itself should still remain valid because
-            historical reward information is stored as a snapshot.
-        */
-
-        if (
-            redemption.rewardId !== null &&
-            redemption.rewardId !== undefined &&
-            !mongoose.Types.ObjectId.isValid(redemption.rewardId)
-        ) {
-
-            console.error(
-                "Invalid rewardId in redemption:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption reward data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 9. REWARD SNAPSHOT VALIDATION
-        // =========================================================
-
-        if (
-            typeof redemption.rewardTitle !== "string" ||
-            redemption.rewardTitle.trim().length === 0
-        ) {
-
-            console.error(
-                "Invalid reward title snapshot:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption reward data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 10. POINTS SPENT VALIDATION
-        // =========================================================
-
-        if (
-            !Number.isFinite(redemption.pointsSpent) ||
-            !Number.isInteger(redemption.pointsSpent) ||
-            redemption.pointsSpent < 1
-        ) {
-
-            console.error(
-                "Invalid pointsSpent:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption points data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 11. VOUCHER VALUE VALIDATION
-        // =========================================================
-
-        if (
-            !Number.isFinite(redemption.voucherValue) ||
-            redemption.voucherValue < 0
-        ) {
-
-            console.error(
-                "Invalid voucherValue:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption voucher data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 12. VOUCHER PROVIDER VALIDATION
-        // =========================================================
-
-        if (
-            typeof redemption.voucherProvider !== "string" ||
-            redemption.voucherProvider.trim().length === 0
-        ) {
-
-            console.error(
-                "Invalid voucherProvider:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption voucher data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 13. REDEMPTION STATUS VALIDATION
-        // =========================================================
-
-        const allowedStatuses = [
-            "pending",
-            "completed",
-            "cancelled"
-        ];
-
-
-        if (!allowedStatuses.includes(redemption.status)) {
-
-            console.error(
-                "Invalid redemption status:",
-                redemption._id,
-                redemption.status
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption status data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 14. REDEEMED DATE VALIDATION
-        // =========================================================
-
-        if (
-            !redemption.redeemedAt ||
-            Number.isNaN(
-                new Date(redemption.redeemedAt).getTime()
-            )
-        ) {
-
-            console.error(
-                "Invalid redeemedAt:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption date data",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 15. VOUCHER CODE VALIDATION
-        // =========================================================
-
-        /*
-            voucherCode is allowed to be null because a pending
-            redemption may not have a voucher code yet.
-        */
-
-        if (
-            redemption.voucherCode !== null &&
-            redemption.voucherCode !== undefined &&
-            typeof redemption.voucherCode !== "string"
-        ) {
-
-            console.error(
-                "Invalid voucherCode:",
-                redemption._id
-            );
-
-            return res.status(500).json({
-                message: "Invalid redemption voucher code",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
-        // 16. PREPARE SAFE RESPONSE
-        // =========================================================
-
-        /*
-            userId was selected only so that ownership could be
-            validated.
-
-            It is deliberately removed from the public response.
-        */
-
-        const {
-            userId,
-            ...safeRedemption
-        } = redemption;
-
-
-        // =========================================================
-        // 17. SUCCESS RESPONSE
-        // =========================================================
+        // =====================================================
+        // SUCCESS RESPONSE
+        // =====================================================
 
         return res.status(200).json({
+
             message: "Redemption fetched successfully",
+
             status: "success",
-            data: safeRedemption
+
+            data: responseData
         });
 
+    } catch (error) {
 
-    } catch (err) {
-
-        // =========================================================
-        // 18. DATABASE / UNEXPECTED ERROR
-        // =========================================================
-
-        console.error(
-            "getMyRedemptionHandler error:",
-            err
+        return handleControllerError(
+            res,
+            error,
+            "getMyRedemptionHandler"
         );
-
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
     }
 }
 
+
+// =============================================================
+// 8. CREATE REWARD — OWNER ONLY
+// =============================================================
+
 async function createRewardHandler(req, res) {
+
     try {
 
-        // =========================================================
+        // =====================================================
         // 1. AUTHENTICATION VALIDATION
-        // =========================================================
+        // =====================================================
 
-        if (!req.user || !req.user._id) {
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
+        const authenticatedUserId =
+            getAuthenticatedUserId(req);
+
+
+        // =====================================================
+        // 2. OWNER AUTHORIZATION
+        // =====================================================
+
+        /*
+            ConnectSpherr currently does not have an admin panel.
+
+            Only the configured platform owner should be able
+            to create rewards through this endpoint.
+
+            If REWARD_OWNER_USER_ID is not configured,
+            reward creation through this API is disabled.
+        */
+
+        const ownerUserId =
+            process.env.REWARD_OWNER_USER_ID;
+
+        if (
+            !isValidObjectId(ownerUserId) ||
+
+            authenticatedUserId.toString() !==
+            ownerUserId.toLowerCase()
+        ) {
+
+            throwControllerError(
+                "You are not authorized to create rewards",
+                403,
+                "REWARD_OWNER_ACCESS_REQUIRED"
+            );
         }
 
-        if (!mongoose.Types.ObjectId.isValid(req.user._id)) {
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
+        await verifyUserExists(
+            authenticatedUserId
+        );
+
+
+        // =====================================================
+        // 3. REQUEST BODY VALIDATION
+        // =====================================================
+
+        if (
+            !req.body ||
+            typeof req.body !== "object" ||
+            Array.isArray(req.body)
+        ) {
+
+            throwControllerError(
+                "Invalid request body",
+                400
+            );
         }
-
-
-        // =========================================================
-        // 2. EXTRACT REQUEST DATA
-        // =========================================================
 
         const {
+
             title,
+
             description,
+
             pointsRequired,
+
             voucherValue,
+
             voucherProvider,
+
             stock,
+
             expiryDate,
+
             status
+
         } = req.body;
 
 
-        // =========================================================
-        // 3. BASIC REQUIRED-FIELD VALIDATION
-        // =========================================================
-
-        if (typeof title !== "string" || title.trim().length === 0) {
-            return res.status(400).json({
-                message: "Reward title is required",
-                status: "Failure"
-            });
-        }
-
-        if (typeof description !== "string" || description.trim().length === 0) {
-            return res.status(400).json({
-                message: "Reward description is required",
-                status: "Failure"
-            });
-        }
-
-        if (typeof voucherProvider !== "string" || voucherProvider.trim().length === 0) {
-            return res.status(400).json({
-                message: "Voucher provider is required",
-                status: "Failure"
-            });
-        }
-
-
-        // =========================================================
+        // =====================================================
         // 4. TITLE VALIDATION
-        // =========================================================
+        // =====================================================
+
+        if (!isNonEmptyString(title)) {
+
+            throwControllerError(
+                "Reward title is required",
+                400
+            );
+        }
 
         const normalizedTitle = title.trim();
 
-        if (normalizedTitle.length < 3) {
-            return res.status(400).json({
-                message: "Reward title must be at least 3 characters",
-                status: "Failure"
-            });
-        }
+        if (
+            normalizedTitle.length < 3 ||
+            normalizedTitle.length > 100
+        ) {
 
-        if (normalizedTitle.length > 100) {
-            return res.status(400).json({
-                message: "Reward title cannot exceed 100 characters",
-                status: "Failure"
-            });
+            throwControllerError(
+                "Reward title must contain between 3 and 100 characters",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 5. DESCRIPTION VALIDATION
-        // =========================================================
+        // =====================================================
 
-        const normalizedDescription = description.trim();
+        if (!isNonEmptyString(description)) {
 
-        if (normalizedDescription.length < 10) {
-            return res.status(400).json({
-                message: "Reward description must be at least 10 characters",
-                status: "Failure"
-            });
+            throwControllerError(
+                "Reward description is required",
+                400
+            );
         }
 
-        if (normalizedDescription.length > 1000) {
-            return res.status(400).json({
-                message: "Reward description cannot exceed 1000 characters",
-                status: "Failure"
-            });
+        const normalizedDescription =
+            description.trim();
+
+        if (
+            normalizedDescription.length < 10 ||
+            normalizedDescription.length > 1000
+        ) {
+
+            throwControllerError(
+                "Reward description must contain between 10 and 1000 characters",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 6. VOUCHER PROVIDER VALIDATION
-        // =========================================================
+        // =====================================================
 
-        const normalizedProvider = voucherProvider.trim();
+        if (!isNonEmptyString(voucherProvider)) {
 
-        if (normalizedProvider.length < 2) {
-            return res.status(400).json({
-                message: "Voucher provider must be at least 2 characters",
-                status: "Failure"
-            });
+            throwControllerError(
+                "Voucher provider is required",
+                400
+            );
         }
 
-        if (normalizedProvider.length > 100) {
-            return res.status(400).json({
-                message: "Voucher provider cannot exceed 100 characters",
-                status: "Failure"
-            });
+        const normalizedProvider =
+            voucherProvider.trim();
+
+        if (
+            normalizedProvider.length < 2 ||
+            normalizedProvider.length > 100
+        ) {
+
+            throwControllerError(
+                "Voucher provider must contain between 2 and 100 characters",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 7. POINTS REQUIRED VALIDATION
-        // =========================================================
+        // =====================================================
 
-        if (
-            typeof pointsRequired !== "number" ||
-            !Number.isFinite(pointsRequired) ||
-            !Number.isInteger(pointsRequired) ||
-            pointsRequired < 1
-        ) {
-            return res.status(400).json({
-                message: "Points required must be a positive integer",
-                status: "Failure"
-            });
+        if (!isValidInteger(pointsRequired, 1)) {
+
+            throwControllerError(
+                "Points required must be a positive integer",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 8. VOUCHER VALUE VALIDATION
-        // =========================================================
+        // =====================================================
 
-        if (
-            typeof voucherValue !== "number" ||
-            !Number.isFinite(voucherValue) ||
-            voucherValue < 0
-        ) {
-            return res.status(400).json({
-                message: "Voucher value must be a non-negative number",
-                status: "Failure"
-            });
+        if (!isValidNumber(voucherValue, 0)) {
+
+            throwControllerError(
+                "Voucher value must be a non-negative number",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 9. STOCK VALIDATION
-        // =========================================================
+        // =====================================================
 
-        if (
-            typeof stock !== "number" ||
-            !Number.isFinite(stock) ||
-            !Number.isInteger(stock) ||
-            stock < 0
-        ) {
-            return res.status(400).json({
-                message: "Reward stock must be a non-negative integer",
-                status: "Failure"
-            });
+        if (!isValidInteger(stock, 0)) {
+
+            throwControllerError(
+                "Reward stock must be a non-negative integer",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 10. STATUS VALIDATION
-        // =========================================================
+        // =====================================================
 
-        const rewardStatus = status ?? "active";
+        const rewardStatus =
+            status ?? "active";
 
-        const allowedStatuses = [
-            "active",
-            "inactive",
-            "out_of_stock"
-        ];
+        if (!REWARD_STATUSES.includes(rewardStatus)) {
 
-        if (!allowedStatuses.includes(rewardStatus)) {
-            return res.status(400).json({
-                message: "Invalid reward status",
-                status: "Failure"
-            });
+            throwControllerError(
+                "Invalid reward status",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 11. EXPIRY DATE VALIDATION
-        // =========================================================
+        // =====================================================
 
         let normalizedExpiryDate = null;
 
-        if (expiryDate !== undefined && expiryDate !== null && expiryDate !== "") {
+        if (
+            expiryDate !== undefined &&
+            expiryDate !== null &&
+            expiryDate !== ""
+        ) {
 
-            const parsedExpiryDate = new Date(expiryDate);
+            if (!isValidDate(expiryDate)) {
 
-            if (Number.isNaN(parsedExpiryDate.getTime())) {
-                return res.status(400).json({
-                    message: "Expiry date must be a valid date",
-                    status: "Failure"
-                });
+                throwControllerError(
+                    "Expiry date must be a valid date",
+                    400
+                );
             }
 
-            normalizedExpiryDate = parsedExpiryDate;
+            normalizedExpiryDate =
+                new Date(expiryDate);
         }
 
 
-        // =========================================================
-        // 12. BUSINESS VALIDATION
-        // =========================================================
+        // =====================================================
+        // 12. BUSINESS RULE VALIDATION
+        // =====================================================
 
-        // A reward with zero stock should not be created as active.
-        if (rewardStatus === "active" && stock === 0) {
-            return res.status(400).json({
-                message: "An active reward must have stock greater than 0",
-                status: "Failure"
-            });
+        // An active reward must have available stock.
+
+        if (
+            rewardStatus === "active" &&
+            stock === 0
+        ) {
+
+            throwControllerError(
+                "An active reward must have stock greater than 0",
+                400
+            );
         }
 
-        // An expired reward should not be created as active.
+        // An out-of-stock reward cannot contain available stock.
+
+        if (
+            rewardStatus === "out_of_stock" &&
+            stock > 0
+        ) {
+
+            throwControllerError(
+                "An out-of-stock reward must have zero stock",
+                400
+            );
+        }
+
+        // An expired reward cannot be created as active.
+
         if (
             rewardStatus === "active" &&
             normalizedExpiryDate !== null &&
             normalizedExpiryDate <= new Date()
         ) {
-            return res.status(400).json({
-                message: "An active reward must have a future expiry date",
-                status: "Failure"
-            });
+
+            throwControllerError(
+                "An active reward must have a future expiry date",
+                400
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 13. CREATE REWARD
-        // =========================================================
+        // =====================================================
 
         const reward = await RewardModel.create({
+
             title: normalizedTitle,
+
             description: normalizedDescription,
+
             pointsRequired,
+
             voucherValue,
+
             voucherProvider: normalizedProvider,
+
             stock,
+
             expiryDate: normalizedExpiryDate,
+
             status: rewardStatus
         });
 
 
-        // =========================================================
-        // 14. DEFENSIVE RESPONSE VALIDATION
-        // =========================================================
+        // =====================================================
+        // 14. VALIDATE CREATED REWARD
+        // =====================================================
 
-        if (!reward || !reward._id) {
-            return res.status(500).json({
-                message: "Reward creation failed",
-                status: "Failure"
-            });
+        if (
+            !reward ||
+            !isValidObjectId(reward._id)
+        ) {
+
+            throwControllerError(
+                "Reward creation failed",
+                500
+            );
         }
 
 
-        // =========================================================
+        // =====================================================
         // 15. SUCCESS RESPONSE
-        // =========================================================
+        // =====================================================
 
         return res.status(201).json({
+
             message: "Reward created successfully",
+
             status: "success",
+
             data: {
+
                 _id: reward._id,
+
                 title: reward.title,
+
                 description: reward.description,
+
                 pointsRequired: reward.pointsRequired,
+
                 voucherValue: reward.voucherValue,
+
                 voucherProvider: reward.voucherProvider,
+
                 stock: reward.stock,
+
                 expiryDate: reward.expiryDate,
+
                 status: reward.status,
+
                 createdAt: reward.createdAt
             }
         });
 
-    } catch (err) {
+    } catch (error) {
 
-        console.error("Create reward error:", err);
+        // Mongoose schema validation error.
 
-        // Mongoose validation error
-        if (err.name === "ValidationError") {
+        if (error.name === "ValidationError") {
+
             return res.status(400).json({
+
                 message: "Invalid reward data",
+
                 status: "Failure",
-                errors: Object.values(err.errors).map(error => error.message)
+
+                errors: Object.values(
+                    error.errors
+                ).map((validationError) => {
+
+                    return validationError.message;
+                })
             });
         }
 
-        // Invalid ObjectId / Cast error
-        if (err.name === "CastError") {
+        // Mongoose cast error.
+
+        if (error.name === "CastError") {
+
             return res.status(400).json({
+
                 message: "Invalid reward data",
+
                 status: "Failure"
             });
         }
 
-        return res.status(500).json({
-            message: "Internal server error.",
-            status: "Failure"
-        });
+        return handleControllerError(
+            res,
+            error,
+            "createRewardHandler"
+        );
     }
 }
 
+
+// =============================================================
+// EXPORT CONTROLLER HANDLERS
+// =============================================================
+
 module.exports = {
+
     getAllRewardHandler,
+
     getRewardHandler,
+
     getMyPointsHandler,
-    getMyPointsHistoryHandler,
+
+    getMyPointsHistoryHandler,  
+
     redeemRewardHandler,
+
     getMyRedemptionsHandler,
+
     getMyRedemptionHandler,
+
     createRewardHandler
 };

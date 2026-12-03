@@ -3,7 +3,7 @@ const UserModel = require("../Models/UserModel");
 const jwt = require("jsonwebtoken");
 const util = require("util");
 const bcrypt = require("bcrypt");
-const {mailSender} = require("./EmailSender");
+const { mailSender } = require("../Services/ResetPasswordMailService");
 const { verify } = require("crypto");
 
 

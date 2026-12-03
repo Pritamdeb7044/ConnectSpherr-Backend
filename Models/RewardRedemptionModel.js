@@ -17,8 +17,6 @@ const rewardRedemptionSchemaRules = {
     },
 
     // Snapshot of reward information at redemption time.
-    // This protects historical records if the Reward document
-    // is modified later.
 
     rewardTitle: {
         type: String,
@@ -28,7 +26,7 @@ const rewardRedemptionSchemaRules = {
 
     pointsSpent: {
         type: Number,
-        required: [true, "Points spent is required"],
+        required: [true, "Points spent must be at least 1"],
         min: [1, "Points spent must be at least 1"],
         validate: {
             validator: Number.isInteger,
@@ -48,11 +46,30 @@ const rewardRedemptionSchemaRules = {
         trim: true
     },
 
+    // Voucher code must not be exposed to the frontend.
+
     voucherCode: {
         type: String,
         trim: true,
-        default: null
+        default: null,
+        select: false
     },
+
+    // Registered email address at the time of redemption.
+
+    deliveryEmail: {
+        type: String,
+        required: [true, "Delivery email is required"],
+        trim: true,
+        lowercase: true,
+        immutable: true,
+        match: [
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+            "Invalid delivery email address"
+        ]
+    },
+
+    // Actual reward fulfilment status.
 
     status: {
         type: String,
@@ -60,13 +77,50 @@ const rewardRedemptionSchemaRules = {
             values: ["pending", "completed", "cancelled"],
             message: "Invalid redemption status"
         },
-        default: "completed"
+        default: "pending"
     },
+
+    // Tracks the redemption request email sent to the owner.
+
+    ownerEmailStatus: {
+        type: String,
+        enum: {
+            values: ["pending", "sent", "failed"],
+            message: "Invalid owner email status"
+        },
+        default: "pending"
+    },
+
+    // Time when EmailJS accepted the owner's notification.
+
+    ownerEmailSentAt: {
+        type: Date,
+        default: null
+    },
+
+    // Number of owner notification attempts.
+
+    ownerEmailAttempts: {
+        type: Number,
+        min: [0, "Email attempts cannot be negative"],
+        default: 0,
+        validate: {
+            validator: Number.isInteger,
+            message: "Email attempts must be an integer"
+        }
+    },
+
+    // Time when the user redeemed the reward.
 
     redeemedAt: {
         type: Date,
         default: Date.now,
         immutable: true
+    },
+
+    completedAt: {
+        type: Date,
+        default: null
     }
 };
 
@@ -77,28 +131,26 @@ const rewardRedemptionSchema = new mongoose.Schema(
     }
 );
 
-
-// Main query:
-// user's redemption history, newest first.
 rewardRedemptionSchema.index({
     userId: 1,
     redeemedAt: -1
 });
 
-
-// Useful for reward-specific redemption queries.
 rewardRedemptionSchema.index({
     rewardId: 1,
     redeemedAt: -1
 });
 
-
-// Useful for status-based queries.
 rewardRedemptionSchema.index({
     status: 1,
     redeemedAt: -1
 });
 
+rewardRedemptionSchema.index({
+    ownerEmailStatus: 1,
+    status: 1,
+    redeemedAt: 1
+});
 
 const rewardRedemptionModel = mongoose.model(
     "RewardRedemption",
