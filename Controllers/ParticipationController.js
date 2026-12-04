@@ -1,61 +1,207 @@
-const ParticipationModel = require("../Models/ParticipationModel");
-const ActivityModel = require("../Models/ActivityModel")
 const mongoose = require("mongoose");
 
+const ParticipationModel = require("../Models/ParticipationModel");
+const ActivityModel = require("../Models/ActivityModel");
+
+const NotificationService = require("../Services/NotificationService");
+
+// ============================================================
+// HELPER: PARTICIPATION CONTROLLER ERROR
+// ============================================================
+
+class ParticipationControllerError extends Error {
+
+    constructor(statusCode, message) {
+
+        super(message);
+
+        this.name = "ParticipationControllerError";
+        this.statusCode = statusCode;
+    }
+}
+
+
+// ============================================================
+// HELPER: EXECUTE NOTIFICATION SAFELY
+// ============================================================
+
+async function executeNotificationSafely(
+    operationName,
+    notificationOperation
+) {
+
+    try {
+
+        return await notificationOperation();
+
+    } catch (error) {
+
+        console.error(
+            `[NotificationService] ${operationName} failed:`,
+            error
+        );
+
+        return null;
+    }
+}
+
+
+// ============================================================
+// HELPER: VALIDATE AUTHENTICATED USER
+// ============================================================
+
+function validateAuthenticatedUser(req) {
+
+    const userId = req.user?._id;
+
+    if (
+        !userId ||
+        !mongoose.isObjectIdOrHexString(userId)
+    ) {
+
+        throw new ParticipationControllerError(
+            401,
+            "Unauthorized access"
+        );
+    }
+
+    return userId;
+}
+
+
+// ============================================================
+// HELPER: VALIDATE ACTIVITY ID
+// ============================================================
+
+function validateActivityId(activityId) {
+
+    if (
+        activityId === undefined ||
+        activityId === null
+    ) {
+
+        throw new ParticipationControllerError(
+            400,
+            "Activity Id is required"
+        );
+    }
+
+    if (
+        typeof activityId !== "string" ||
+        activityId.trim() === ""
+    ) {
+
+        throw new ParticipationControllerError(
+            400,
+            "Activity Id can't be empty"
+        );
+    }
+
+    const normalizedActivityId = activityId.trim();
+
+    if (
+        !mongoose.isObjectIdOrHexString(normalizedActivityId)
+    ) {
+
+        throw new ParticipationControllerError(
+            400,
+            "Invalid activity Id"
+        );
+    }
+
+    return normalizedActivityId;
+}
+
+
+// ============================================================
+// HELPER: HANDLE PARTICIPATION ERRORS
+// ============================================================
+
+function handleParticipationError(
+    res,
+    error,
+    fallbackMessage
+) {
+
+    if (error instanceof ParticipationControllerError) {
+
+        return res.status(error.statusCode).json({
+
+            message: error.message,
+
+            status: "failure"
+        });
+    }
+
+    if (error.code === 11000) {
+
+        return res.status(409).json({
+
+            message: "Duplicate participation record detected",
+
+            status: "failure"
+        });
+    }
+
+    if (error.name === "CastError") {
+
+        return res.status(400).json({
+
+            message: "Invalid data provided",
+
+            status: "failure"
+        });
+    }
+
+    if (error.name === "ValidationError") {
+
+        return res.status(400).json({
+
+            message: "Participation validation failed",
+
+            status: "failure"
+        });
+    }
+
+    console.error("Participation operation error:", error);
+
+    return res.status(500).json({
+
+        message: fallbackMessage,
+
+        status: "failure"
+    });
+}
+
+// ============================================================
+// JOIN ACTIVITY HANDLER
+// ============================================================
+
 async function joinActivityHandler(req, res) {
+
     let session;
 
     try {
 
-        // =========================================================
+        // =====================================================
         // 1. AUTHENTICATION
-        // =========================================================
+        // =====================================================
 
-        if (!req.user || !req.user._id) {
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "failure"
-            });
-        }
+        const userId = validateAuthenticatedUser(req);
 
-        // =========================================================
+
+        // =====================================================
         // 2. ACTIVITY ID VALIDATION
-        // =========================================================
+        // =====================================================
 
-        const { activityId } = req.params;
+        const normalizedActivityId = validateActivityId(
+            req.params.activityId
+        );
 
-        if (
-            activityId === undefined ||
-            activityId === null
-        ) {
-            return res.status(400).json({
-                message: "Activity Id is required",
-                status: "failure"
-            });
-        }
 
-        if (
-            typeof activityId !== "string" ||
-            activityId.trim() === ""
-        ) {
-            return res.status(400).json({
-                message: "Activity Id can't be empty",
-                status: "failure"
-            });
-        }
-
-        const normalizedActivityId = activityId.trim();
-
-        if (!mongoose.Types.ObjectId.isValid(normalizedActivityId)) {
-            return res.status(400).json({
-                message: "Invalid activity Id",
-                status: "failure"
-            });
-        }
-
-        // =========================================================
-        // 3. START TRANSACTION
-        // =========================================================
+        // =====================================================
+        // 3. START DATABASE SESSION
+        // =====================================================
 
         session = await mongoose.startSession();
 
@@ -63,658 +209,838 @@ async function joinActivityHandler(req, res) {
         let joinedActivity = null;
         let wasRejoin = false;
 
+
+        // =====================================================
+        // 4. START TRANSACTION
+        // =====================================================
+
         await session.withTransaction(async () => {
+
+            /*
+                MongoDB may retry the transaction callback.
+
+                Reset temporary variables before each attempt.
+            */
+
+            joinedParticipation = null;
+            joinedActivity = null;
+            wasRejoin = false;
 
             const currentTime = new Date();
 
-            // =====================================================
-            // 4. FETCH ACTIVITY
-            // =====================================================
+
+            // =================================================
+            // 5. FETCH ACTIVITY
+            // =================================================
 
             const activity = await ActivityModel
                 .findById(normalizedActivityId)
                 .session(session);
 
+
             if (!activity) {
-                throw new Error("ACTIVITY_NOT_FOUND");
+
+                throw new ParticipationControllerError(
+                    404,
+                    "Activity not found"
+                );
             }
 
-            // =====================================================
-            // 5. ACTIVITY STATUS
-            // =====================================================
+
+            // =================================================
+            // 6. VALIDATE ACTIVITY STATUS
+            // =================================================
 
             if (activity.status === "closed") {
-                throw new Error("ACTIVITY_CLOSED");
+
+                throw new ParticipationControllerError(
+                    400,
+                    "This activity is closed and can't be joined"
+                );
             }
+
 
             if (activity.status === "completed") {
-                throw new Error("ACTIVITY_COMPLETED");
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Completed activities can't be joined"
+                );
             }
+
 
             if (activity.status === "cancelled") {
-                throw new Error("ACTIVITY_CANCELLED");
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Cancelled activities can't be joined"
+                );
             }
+
 
             if (activity.status !== "active") {
-                throw new Error("ACTIVITY_NOT_ACTIVE");
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Activity can't be joined in its current state"
+                );
             }
 
-            // =====================================================
-            // 6. TIME VALIDATION
-            // =====================================================
+
+            // =================================================
+            // 7. TIME VALIDATION
+            // =================================================
 
             if (
                 currentTime >=
                 new Date(activity.registrationDeadline)
             ) {
-                throw new Error("REGISTRATION_CLOSED");
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Registration deadline has passed"
+                );
             }
+
 
             if (
                 currentTime >=
                 new Date(activity.activityDate)
             ) {
-                throw new Error("ACTIVITY_STARTED");
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Activity has already been started or passed"
+                );
             }
 
-            // =====================================================
-            // 7. FIND EXISTING PARTICIPATION
-            // =====================================================
-            //
-            // IMPORTANT:
-            // ParticipationModel uses:
-            //
-            // userId
-            // activityId
-            // status
-            //
-            // =====================================================
+
+            // =================================================
+            // 8. CREATOR VALIDATION
+            // =================================================
+
+            /*
+                Activity creator is automatically registered
+                as a participant during activity creation.
+            */
+
+            if (
+                activity.createdBy.toString() ===
+                userId.toString()
+            ) {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Activity creator is already considered as a participant"
+                );
+            }
+
+
+            // =================================================
+            // 9. FETCH EXISTING PARTICIPATION
+            // =================================================
 
             const existingParticipation =
                 await ParticipationModel
                     .findOne({
-                        userId: req.user._id,
+
+                        userId,
+
                         activityId: activity._id
+
                     })
                     .session(session);
 
-            // Already joined
-            if (
-                existingParticipation &&
-                existingParticipation.status === "joined"
-            ) {
-                throw new Error("ALREADY_JOINED");
+
+            if (existingParticipation) {
+
+                if (
+                    existingParticipation.status === "joined"
+                ) {
+
+                    throw new ParticipationControllerError(
+                        400,
+                        "You have already joined this activity"
+                    );
+                }
+
+
+                if (
+                    existingParticipation.status === "completed"
+                ) {
+
+                    throw new ParticipationControllerError(
+                        400,
+                        "You have already completed this activity"
+                    );
+                }
+
+
+                if (
+                    existingParticipation.status !== "cancelled"
+                ) {
+
+                    throw new ParticipationControllerError(
+                        400,
+                        "Participation cannot be reactivated"
+                    );
+                }
             }
 
-            // Already completed
-            if (
-                existingParticipation &&
-                existingParticipation.status === "completed"
-            ) {
-                throw new Error("ALREADY_COMPLETED");
-            }
 
-            // =====================================================
-            // 8. CREATOR VALIDATION
-            // =====================================================
-
-            if (
-                activity.createdBy.toString() ===
-                req.user._id.toString()
-            ) {
-                throw new Error("CREATOR_ALREADY_PARTICIPANT");
-            }
-
-            // =====================================================
-            // 9. CURRENT PARTICIPANT COUNT
-            // =====================================================
+            // =================================================
+            // 10. CHECK PARTICIPANT CAPACITY
+            // =================================================
 
             const participantCount =
                 await ParticipationModel.countDocuments({
+
                     activityId: activity._id,
+
                     status: "joined"
+
                 }).session(session);
 
+
             if (
-                participantCount >=
-                activity.maxParticipants
+                participantCount >= activity.maxParticipants
             ) {
-                throw new Error("ACTIVITY_FULL");
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Maximum participant limit has been reached"
+                );
             }
 
-            // =====================================================
-            // 10. UPDATE ACTIVITY
-            // =====================================================
-            //
-            // This provides a common write point for concurrent
-            // join requests.
-            //
-            // =====================================================
+
+            // =================================================
+            // 11. COMMON ACTIVITY DOCUMENT WRITE
+            // =================================================
+
+            /*
+                Concurrent join and leave operations must
+                modify the same activity document.
+
+                This allows MongoDB to detect conflicting
+                transactions and retry them when appropriate.
+            */
 
             const activityWriteResult =
                 await ActivityModel.updateOne(
+
                     {
+
                         _id: activity._id,
-                        status: "active"
-                    },
-                    {
-                        $set: {
-                            updatedAt: currentTime
+
+                        status: "active",
+
+                        registrationDeadline: {
+                            $gt: currentTime
+                        },
+
+                        activityDate: {
+                            $gt: currentTime
                         }
                     },
+
                     {
+
+                        $currentDate: {
+
+                            updatedAt: true
+                        }
+                    },
+
+                    {
+
                         session
                     }
                 );
 
+
             if (
                 activityWriteResult.matchedCount !== 1
             ) {
-                throw new Error("ACTIVITY_CONFLICT");
+
+                throw new ParticipationControllerError(
+                    409,
+                    "The activity was updated by another request. Please try again."
+                );
             }
 
-            // =====================================================
-            // 11. CREATE / REACTIVATE PARTICIPATION
-            // =====================================================
+
+            // =================================================
+            // 12. CREATE OR REACTIVATE PARTICIPATION
+            // =================================================
 
             if (
                 existingParticipation &&
                 existingParticipation.status === "cancelled"
             ) {
 
-                // Rejoin
+                // Reactivate previously cancelled participation.
+
                 existingParticipation.status = "joined";
+
                 existingParticipation.joinedAt = currentTime;
+
                 existingParticipation.completedAt = null;
+
                 existingParticipation.pointsAwarded = 0;
 
+
                 await existingParticipation.save({
+
                     session
                 });
 
-                joinedParticipation =
-                    existingParticipation;
+
+                joinedParticipation = existingParticipation;
 
                 wasRejoin = true;
 
             } else {
 
-                // New participation
+                // Create new participation.
+
                 const participationResult =
                     await ParticipationModel.create(
+
                         [
+
                             {
-                                userId: req.user._id,
+
+                                userId,
+
                                 activityId: activity._id,
+
                                 status: "joined",
+
                                 joinedAt: currentTime,
+
                                 completedAt: null,
+
                                 pointsAwarded: 0
                             }
                         ],
+
                         {
+
                             session
                         }
                     );
 
-                joinedParticipation =
-                    participationResult[0];
+
+                joinedParticipation = participationResult[0];
             }
 
-            // =====================================================
-            // 12. CHECK WHETHER ACTIVITY BECAME FULL
-            // =====================================================
+
+            // =================================================
+            // 13. CHECK UPDATED PARTICIPANT COUNT
+            // =================================================
 
             const updatedParticipantCount =
-                await ParticipationModel
-                    .countDocuments({
-                        activityId: activity._id,
-                        status: "joined"
-                    })
-                    .session(session);
+                await ParticipationModel.countDocuments({
+
+                    activityId: activity._id,
+
+                    status: "joined"
+
+                }).session(session);
+
+
+            // =================================================
+            // 14. CLOSE ACTIVITY IF FULL
+            // =================================================
 
             if (
                 updatedParticipantCount >=
                 activity.maxParticipants
             ) {
+
                 activity.status = "closed";
+
                 activity.closureReason = "full";
 
+                activity.updatedAt = new Date();
+
+
                 await activity.save({
+
                     session
                 });
             }
 
+
             joinedActivity = activity;
         });
 
-        // =========================================================
-        // 13. NOTIFICATION
-        // =========================================================
 
-        try {
+        // =====================================================
+        // 15. TRANSACTION COMMITTED
+        // =====================================================
 
-            await NotificationService.createActivityJoinedNotification({
-                activity: joinedActivity,
-                joiningUser: req.user
-            });
+        /*
+            At this point:
 
-        } catch (notificationError) {
+            1. Participation has been saved.
+            2. Participant capacity has been validated.
+            3. Activity has been closed if full.
+            4. MongoDB transaction has committed.
 
-            console.error(
-                "Activity joined notification error:",
-                notificationError
-            );
-        }
+            Notification generation must happen outside
+            the transaction.
+        */
 
-        // =========================================================
-        // 14. SUCCESS
-        // =========================================================
+
+        // =====================================================
+        // 16. CREATE REAL-TIME JOIN NOTIFICATION
+        // =====================================================
+
+        await executeNotificationSafely(
+
+            "ACTIVITY_JOINED",
+
+            async () => {
+
+                return await NotificationService
+                    .createActivityJoinedNotification({
+
+                        activity: joinedActivity,
+
+                        joiningUser: req.user
+                    });
+            }
+        );
+
+
+        // =====================================================
+        // 17. SUCCESS RESPONSE
+        // =====================================================
 
         return res.status(
             wasRejoin ? 200 : 201
         ).json({
 
             message:
+
                 wasRejoin
+
                     ? "You have successfully rejoined the activity"
+
                     : "Successfully joined the activity",
 
-            participation:
-                joinedParticipation,
+            participation: joinedParticipation,
 
-            activityStatus:
-                joinedActivity.status,
+            activityStatus: joinedActivity.status,
 
-            status:
-                "success"
+            status: "success"
         });
 
-    } catch (err) {
 
-        console.error(
-            "Join activity error:",
-            err
+    } catch (error) {
+
+        return handleParticipationError(
+
+            res,
+
+            error,
+
+            "Unable to join the activity. Please try again later"
         );
 
-        // =========================================================
-        // BUSINESS ERRORS
-        // =========================================================
-
-        const businessErrors = {
-
-            ACTIVITY_NOT_FOUND: [
-                404,
-                "Activity not found"
-            ],
-
-            ACTIVITY_CLOSED: [
-                400,
-                "This activity is closed and can't be joined"
-            ],
-
-            ACTIVITY_COMPLETED: [
-                400,
-                "Completed activities can't be joined"
-            ],
-
-            ACTIVITY_CANCELLED: [
-                400,
-                "Cancelled activities can't be joined"
-            ],
-
-            ACTIVITY_NOT_ACTIVE: [
-                400,
-                "Activity can't be joined in its current state"
-            ],
-
-            REGISTRATION_CLOSED: [
-                400,
-                "Registration deadline has passed"
-            ],
-
-            ACTIVITY_STARTED: [
-                400,
-                "Activity has already been started or passed"
-            ],
-
-            ALREADY_JOINED: [
-                400,
-                "You have already joined this activity"
-            ],
-
-            ALREADY_COMPLETED: [
-                400,
-                "You have already completed this activity"
-            ],
-
-            CREATOR_ALREADY_PARTICIPANT: [
-                400,
-                "Activity creator is already considered as a participant"
-            ],
-
-            ACTIVITY_FULL: [
-                400,
-                "Maximum participant limit has been reached"
-            ],
-
-            ACTIVITY_CONFLICT: [
-                409,
-                "The activity was updated by another request. Please try again."
-            ]
-        };
-
-        if (businessErrors[err.message]) {
-
-            const [
-                statusCode,
-                message
-            ] = businessErrors[err.message];
-
-            return res.status(statusCode).json({
-                message,
-                status: "failure"
-            });
-        }
-
-        // Duplicate participation
-        if (err.code === 11000) {
-            return res.status(409).json({
-                message: "You have already joined this activity",
-                status: "failure"
-            });
-        }
-
-        if (err.name === "CastError") {
-            return res.status(400).json({
-                message: "Invalid data provided",
-                status: "failure"
-            });
-        }
-
-        if (err.name === "ValidationError") {
-            return res.status(400).json({
-                message: err.message,
-                status: "failure"
-            });
-        }
-
-        return res.status(500).json({
-            message:
-                "Unable to join the activity. Please try again later",
-            status: "failure"
-        });
 
     } finally {
 
         if (session) {
+
             await session.endSession();
         }
     }
 }
 
+// ============================================================
+// LEAVE ACTIVITY HANDLER
+// ============================================================
+
 async function leaveActivityHandler(req, res) {
+
+    let session;
 
     try {
 
-        // =========================================================
+        // =====================================================
         // 1. AUTHENTICATION
-        // =========================================================
+        // =====================================================
 
-        if (!req.user || !req.user._id) {
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "failure"
+        const userId = validateAuthenticatedUser(req);
+
+
+        // =====================================================
+        // 2. ACTIVITY ID VALIDATION
+        // =====================================================
+
+        const normalizedActivityId = validateActivityId(
+            req.params.activityId
+        );
+
+
+        // =====================================================
+        // 3. START DATABASE SESSION
+        // =====================================================
+
+        session = await mongoose.startSession();
+
+        let cancelledParticipation = null;
+        let updatedActivity = null;
+
+
+        // =====================================================
+        // 4. START TRANSACTION
+        // =====================================================
+
+        await session.withTransaction(async () => {
+
+            cancelledParticipation = null;
+            updatedActivity = null;
+
+            const currentTime = new Date();
+
+
+            // =================================================
+            // 5. FETCH ACTIVITY
+            // =================================================
+
+            const activity = await ActivityModel
+                .findById(normalizedActivityId)
+                .session(session);
+
+
+            if (!activity) {
+
+                throw new ParticipationControllerError(
+                    404,
+                    "Activity not found"
+                );
+            }
+
+
+            // =================================================
+            // 6. CREATOR CANNOT LEAVE
+            // =================================================
+
+            if (
+                activity.createdBy.toString() ===
+                userId.toString()
+            ) {
+
+                throw new ParticipationControllerError(
+                    403,
+                    "Activity creator cannot leave their own activity. You can cancel the activity instead"
+                );
+            }
+
+
+            // =================================================
+            // 7. ACTIVITY STATUS VALIDATION
+            // =================================================
+
+            if (activity.status === "completed") {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "You can't leave a completed activity"
+                );
+            }
+
+
+            if (activity.status === "cancelled") {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "You can't leave a cancelled activity"
+                );
+            }
+
+
+            if (
+                activity.status !== "active" &&
+                activity.status !== "closed"
+            ) {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Activity cannot be left in its current state"
+                );
+            }
+
+
+            // =================================================
+            // 8. FETCH PARTICIPATION
+            // =================================================
+
+            const participation =
+                await ParticipationModel
+                    .findOne({
+
+                        userId,
+
+                        activityId: activity._id
+
+                    })
+                    .session(session);
+
+
+            if (!participation) {
+
+                throw new ParticipationControllerError(
+                    404,
+                    "You have not joined this activity"
+                );
+            }
+
+
+            // =================================================
+            // 9. PARTICIPATION STATUS VALIDATION
+            // =================================================
+
+            if (participation.status === "cancelled") {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "You have already left this activity"
+                );
+            }
+
+
+            if (participation.status === "completed") {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Completed participation cannot be cancelled"
+                );
+            }
+
+
+            if (participation.status !== "joined") {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "Participation cannot be cancelled in its current state"
+                );
+            }
+
+
+            // =================================================
+            // 10. REGISTRATION DEADLINE VALIDATION
+            // =================================================
+
+            if (
+                currentTime >=
+                new Date(activity.registrationDeadline)
+            ) {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "You cannot leave after registration deadline"
+                );
+            }
+
+
+            // =================================================
+            // 11. ACTIVITY START TIME VALIDATION
+            // =================================================
+
+            if (
+                currentTime >=
+                new Date(activity.activityDate)
+            ) {
+
+                throw new ParticipationControllerError(
+                    400,
+                    "You cannot leave after the activity has started"
+                );
+            }
+
+
+            // =================================================
+            // 12. COMMON ACTIVITY DOCUMENT WRITE
+            // =================================================
+
+            /*
+                Both join and leave handlers update the
+                activity document inside their transactions.
+            */
+
+            const activityWriteResult =
+                await ActivityModel.updateOne(
+
+                    {
+
+                        _id: activity._id,
+
+                        status: {
+                            $in: ["active", "closed"]
+                        },
+
+                        registrationDeadline: {
+                            $gt: currentTime
+                        },
+
+                        activityDate: {
+                            $gt: currentTime
+                        }
+                    },
+
+                    {
+
+                        $currentDate: {
+
+                            updatedAt: true
+                        }
+                    },
+
+                    {
+
+                        session
+                    }
+                );
+
+
+            if (
+                activityWriteResult.matchedCount !== 1
+            ) {
+
+                throw new ParticipationControllerError(
+                    409,
+                    "The activity was updated by another request. Please try again."
+                );
+            }
+
+
+            // =================================================
+            // 13. CANCEL PARTICIPATION
+            // =================================================
+
+            participation.status = "cancelled";
+
+
+            await participation.save({
+
+                session
             });
-        }
 
-        // =========================================================
-        // 2. ACTIVITY ID
-        // =========================================================
 
-        const { activityId } = req.params;
+            cancelledParticipation = participation;
 
-        if (
-            activityId === undefined ||
-            activityId === null
-        ) {
-            return res.status(400).json({
-                message: "Activity Id is required",
-                status: "failure"
-            });
-        }
 
-        if (
-            typeof activityId !== "string" ||
-            activityId.trim() === ""
-        ) {
-            return res.status(400).json({
-                message: "Invalid activity Id",
-                status: "failure"
-            });
-        }
+            // =================================================
+            // 14. CHECK REMAINING PARTICIPANT COUNT
+            // =================================================
 
-        const normalizedActivityId =
-            activityId.trim();
+            const remainingParticipantCount =
+                await ParticipationModel.countDocuments({
 
-        if (
-            !mongoose.Types.ObjectId.isValid(
-                normalizedActivityId
-            )
-        ) {
-            return res.status(400).json({
-                message: "Invalid activity Id",
-                status: "failure"
-            });
-        }
+                    activityId: activity._id,
 
-        // =========================================================
-        // 3. FETCH ACTIVITY
-        // =========================================================
+                    status: "joined"
 
-        const activity =
-            await ActivityModel.findById(
-                normalizedActivityId
+                }).session(session);
+
+
+            // =================================================
+            // 15. REOPEN ACTIVITY IF NECESSARY
+            // =================================================
+
+            const canReopenActivity = (
+
+                activity.status === "closed" &&
+
+                activity.closureReason === "full" &&
+
+                remainingParticipantCount <
+                    activity.maxParticipants &&
+
+                Date.now() <
+                    new Date(
+                        activity.registrationDeadline
+                    ).getTime() &&
+
+                Date.now() <
+                    new Date(
+                        activity.activityDate
+                    ).getTime()
             );
 
-        if (!activity) {
-            return res.status(404).json({
-                message: "Activity not found",
-                status: "failure"
-            });
-        }
 
-        // =========================================================
-        // 4. CREATOR CANNOT LEAVE
-        // =========================================================
+            if (canReopenActivity) {
 
-        if (
-            activity.createdBy.toString() ===
-            req.user._id.toString()
-        ) {
-            return res.status(403).json({
-                message:
-                    "Activity creator cannot leave their own activity. You can cancel the activity instead",
-                status: "failure"
-            });
-        }
+                activity.status = "active";
 
-        // =========================================================
-        // 5. ACTIVITY STATUS
-        // =========================================================
+                activity.closureReason = null;
 
-        if (activity.status === "completed") {
-            return res.status(400).json({
-                message:
-                    "You can't leave a completed activity",
-                status: "failure"
-            });
-        }
+                activity.updatedAt = new Date();
 
-        if (activity.status === "cancelled") {
-            return res.status(400).json({
-                message:
-                    "You can't leave a cancelled activity",
-                status: "failure"
-            });
-        }
 
-        // =========================================================
-        // 6. FIND USER PARTICIPATION
-        // =========================================================
-        //
-        // IMPORTANT:
-        //
-        // userId + activityId
-        //
-        // =========================================================
+                await activity.save({
 
-        const participation =
-            await ParticipationModel.findOne({
-                userId: req.user._id,
-                activityId: activity._id
-            });
+                    session
+                });
+            }
 
-        if (!participation) {
-            return res.status(404).json({
-                message:
-                    "You have not joined this activity",
-                status: "failure"
-            });
-        }
 
-        // =========================================================
-        // 7. PARTICIPATION STATUS
-        // =========================================================
+            updatedActivity = activity;
+        });
 
-        if (participation.status === "cancelled") {
-            return res.status(400).json({
-                message:
-                    "You have already left this activity",
-                status: "failure"
-            });
-        }
 
-        if (participation.status === "completed") {
-            return res.status(400).json({
-                message:
-                    "Completed participation cannot be cancelled",
-                status: "failure"
-            });
-        }
+        // =====================================================
+        // 16. TRANSACTION COMMITTED
+        // =====================================================
 
-        if (participation.status !== "joined") {
-            return res.status(400).json({
-                message:
-                    "Participation cannot be cancelled in its current state",
-                status: "failure"
-            });
-        }
+        /*
+            Participation cancellation and activity reopening
+            have been committed together.
 
-        // =========================================================
-        // 8. TIME VALIDATION
-        // =========================================================
+            Future leave notifications should be generated
+            here, outside the transaction.
+        */
 
-        const currentTime = new Date();
 
-        if (
-            currentTime >=
-            new Date(activity.registrationDeadline)
-        ) {
-            return res.status(400).json({
-                message:
-                    "You cannot leave after registration deadline",
-                status: "failure"
-            });
-        }
-
-        if (
-            currentTime >=
-            new Date(activity.activityDate)
-        ) {
-            return res.status(400).json({
-                message:
-                    "You cannot leave after the activity has started",
-                status: "failure"
-            });
-        }
-
-        // =========================================================
-        // 9. CANCEL PARTICIPATION
-        // =========================================================
-
-        participation.status = "cancelled";
-
-        await participation.save();
-
-        // =========================================================
-        // 10. REOPEN FULL ACTIVITY IF NECESSARY
-        // =========================================================
-
-        if (
-            activity.status === "closed" &&
-            activity.closureReason === "full"
-        ) {
-
-            activity.status = "active";
-            activity.closureReason = null;
-
-            await activity.save();
-        }
-
-        // =========================================================
-        // 11. SUCCESS
-        // =========================================================
+        // =====================================================
+        // 17. SUCCESS RESPONSE
+        // =====================================================
 
         return res.status(200).json({
 
             message:
                 "You have successfully left the activity",
 
-            activityStatus:
-                activity.status,
+            activityStatus: updatedActivity.status,
 
-            participation,
+            participation: cancelledParticipation,
 
-            status:
-                "success"
+            status: "success"
         });
 
-    } catch (err) {
 
-        console.error(
-            "Leave activity error:",
-            err
+    } catch (error) {
+
+        return handleParticipationError(
+
+            res,
+
+            error,
+
+            "Unable to leave activity. Please try again later."
         );
 
-        if (err.code === 11000) {
-            return res.status(409).json({
-                message:
-                    "Duplicate participation record detected",
-                status: "failure"
-            });
-        }
 
-        if (err.name === "CastError") {
-            return res.status(400).json({
-                message:
-                    "Invalid data provided",
-                status: "failure"
-            });
-        }
+    } finally {
 
-        if (err.name === "ValidationError") {
-            return res.status(400).json({
-                message: err.message,
-                status: "failure"
-            });
-        }
+        if (session) {
 
-        return res.status(500).json({
-            message:
-                "Unable to leave activity. Please try again later.",
-            status: "failure"
-        });
+            await session.endSession();
+        }
     }
 }
 

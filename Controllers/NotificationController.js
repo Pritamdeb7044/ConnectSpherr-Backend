@@ -1,485 +1,1116 @@
 const mongoose = require("mongoose");
-const NotificationModel = require("../Models/NotificationModel");
 
-async function getMyNotificationsHandler (req, res){
+const NotificationModel = require("../Models/NotificationModel");
+const UserModel = require("../Models/UserModel");
+
+const {
+    emitToUser
+} = require("../Socket/SocketServer");
+
+const {
+    SOCKET_EVENTS
+} = require("../Socket/SocketEvents");
+
+
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
+
+const DEFAULT_PAGE = 1;
+
+const DEFAULT_LIMIT = 10;
+
+const MAX_LIMIT = 100;
+
+
+const ACTIVITY_NOTIFICATION_TYPES = Object.freeze([
+
+    "NEARBY_ACTIVITY",
+
+    "ACTIVITY_JOINED",
+
+    "ACTIVITY_COMPLETED"
+]);
+
+
+// ============================================================
+// 2. HELPER: VALIDATE OBJECT ID
+// ============================================================
+
+function isValidObjectId(id) {
+
+    return mongoose.isObjectIdOrHexString(id);
+}
+
+
+// ============================================================
+// 3. HELPER: VALIDATE AUTHENTICATED USER
+// ============================================================
+
+function validateAuthenticatedUser(req, res) {
+
+    const userId = req.user?._id;
+
+
+    if (!userId) {
+
+        res.status(401).json({
+
+            message: "Unauthorized access",
+
+            status: "Failure"
+        });
+
+        return null;
+    }
+
+
+    if (!isValidObjectId(userId)) {
+
+        res.status(401).json({
+
+            message: "Invalid authenticated user",
+
+            status: "Failure"
+        });
+
+        return null;
+    }
+
+
+    return userId;
+}
+
+
+// ============================================================
+// 4. HELPER: VALIDATE PAGINATION
+// ============================================================
+
+function validatePagination(query) {
+
+    let page = DEFAULT_PAGE;
+
+    let limit = DEFAULT_LIMIT;
+
+
+    // --------------------------------------------------------
+    // Validate page
+    // --------------------------------------------------------
+
+    if (query.page !== undefined) {
+
+        if (
+
+            typeof query.page !== "string" ||
+
+            !/^\d+$/.test(query.page)
+
+        ) {
+
+            return {
+
+                valid: false,
+
+                message: "Page must be a positive integer"
+            };
+        }
+
+
+        page = Number(query.page);
+
+
+        if (
+
+            !Number.isSafeInteger(page) ||
+
+            page < 1
+
+        ) {
+
+            return {
+
+                valid: false,
+
+                message: "Page must be a positive integer"
+            };
+        }
+    }
+
+
+    // --------------------------------------------------------
+    // Validate limit
+    // --------------------------------------------------------
+
+    if (query.limit !== undefined) {
+
+        if (
+
+            typeof query.limit !== "string" ||
+
+            !/^\d+$/.test(query.limit)
+
+        ) {
+
+            return {
+
+                valid: false,
+
+                message: "Limit must be a positive integer"
+            };
+        }
+
+
+        limit = Number(query.limit);
+
+
+        if (
+
+            !Number.isSafeInteger(limit) ||
+
+            limit < 1
+
+        ) {
+
+            return {
+
+                valid: false,
+
+                message: "Limit must be a positive integer"
+            };
+        }
+
+
+        if (limit > MAX_LIMIT) {
+
+            return {
+
+                valid: false,
+
+                message: `Limit cannot exceed ${MAX_LIMIT}`
+            };
+        }
+    }
+
+
+    // --------------------------------------------------------
+    // Calculate skip
+    // --------------------------------------------------------
+
+    const skip = (page - 1) * limit;
+
+
+    if (!Number.isSafeInteger(skip)) {
+
+        return {
+
+            valid: false,
+
+            message: "Invalid pagination values"
+        };
+    }
+
+
+    return {
+
+        valid: true,
+
+        page,
+
+        limit,
+
+        skip
+    };
+}
+
+
+// ============================================================
+// 5. HELPER: CHECK NEW NOTIFICATION STATUS
+// ============================================================
+
+async function checkNewNotificationStatus(
+
+    userId,
+
+    lastNotificationSeenAt
+
+) {
+
+    const filter = {
+
+        recipientId: userId
+    };
+
+
+    // --------------------------------------------------------
+    // User has previously opened the notification panel
+    // --------------------------------------------------------
+
+    if (
+
+        lastNotificationSeenAt !== null &&
+
+        lastNotificationSeenAt !== undefined
+
+    ) {
+
+        const seenTimestamp =
+            new Date(lastNotificationSeenAt);
+
+
+        if (!Number.isFinite(seenTimestamp.getTime())) {
+
+            throw new Error(
+                "Invalid last notification seen timestamp"
+            );
+        }
+
+
+        filter.createdAt = {
+
+            $gt: seenTimestamp
+        };
+    }
+
+
+    // --------------------------------------------------------
+    // Check whether matching notifications exist
+    // --------------------------------------------------------
+
+    const notificationExists =
+        await NotificationModel.exists(filter);
+
+
+    return Boolean(notificationExists);
+}
+
+
+// ============================================================
+// 6. HELPER: EMIT NOTIFICATIONS SEEN EVENT
+// ============================================================
+
+function emitNotificationsSeenEvent(
+
+    userId,
+
+    lastNotificationSeenAt
+
+) {
 
     try {
 
-        //Validate authenticated use
-        if(!req.user || !req.user._id){
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
+        const emitted = emitToUser(
+
+            userId,
+
+            SOCKET_EVENTS.NOTIFICATION_SEEN,
+
+            {
+
+                status: "success",
+
+                message: "Notifications marked as seen",
+
+                data: {
+
+                    lastNotificationSeenAt,
+
+                    refreshNotificationStatus: true
+                },
+
+                timestamp: new Date().toISOString()
+            }
+        );
+
+
+        if (!emitted) {
+
+            console.warn(
+                "Notification seen event could not be emitted"
+            );
         }
 
-        const userId = req.user._id;
-        if(!mongoose.Types.ObjectId.isValid(userId)){
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
+
+        return emitted;
+
+
+    } catch (error) {
+
+        /*
+            The user's seen timestamp has already been
+            updated successfully.
+
+            Socket delivery failure must not cause the
+            REST API operation to fail.
+        */
+
+        console.error(
+
+            "emitNotificationsSeenEvent error:",
+
+            error?.name || "UnknownError"
+        );
+
+
+        return false;
+    }
+}
+
+
+// ============================================================
+// 7. GET MY NOTIFICATIONS HANDLER
+// ============================================================
+
+async function getMyNotificationsHandler(req, res) {
+
+    try {
+
+        // ====================================================
+        // VALIDATE AUTHENTICATED USER
+        // ====================================================
+
+        const userId =
+            validateAuthenticatedUser(req, res);
+
+
+        if (!userId) {
+
+            return;
         }
 
-        //Pagination configuration
-        const DEFAULT_PAGE = 1;
-        const DEFAULT_LIMIT = 10;
-        const MAX_LIMIT = 100;
 
-        let page = DEFAULT_PAGE;
-        let limit = DEFAULT_LIMIT;
+        // ====================================================
+        // VALIDATE PAGINATION
+        // ====================================================
 
-        //Validate page query parameter
-        const pageQuery = req.query.page;
-
-        if(pageQuery !== undefined){
-            if(typeof pageQuery !== "string" || !/^\d+$/.test(pageQuery)){
-                return res.status(400).json({
-                    message: "Page must be a positive integer",
-                    status: "Failure"
-                });
-            }
+        const pagination =
+            validatePagination(req.query || {});
 
 
-            page = Number(pageQuery);
-            if (!Number.isSafeInteger(page) || page < 1){
-                return res.status(400).json({
-                    message: "Page must be a positive integer",
-                    status: "Failure"
-                });
-            }
-        }
+        if (!pagination.valid) {
 
-        //Validate limit query parameter
-        const limitQuery = req.query.limit;
-        if(limitQuery !== undefined){
-            if(typeof limitQuery !== "string" || !/^\d+$/.test(limitQuery)){
-                return res.status(400).json({
-                    message: "Limit must be a positive integer",
-                    status: "Failure"
-                });
-            }
-
-
-            limit = Number(limitQuery);
-
-
-            if (
-                !Number.isSafeInteger(limit) ||
-                limit < 1
-            ) {
-
-                return res.status(400).json({
-                    message: "Limit must be a positive integer",
-                    status: "Failure"
-                });
-            }
-
-
-            if (limit > MAX_LIMIT) {
-
-                return res.status(400).json({
-                    message: `Limit cannot exceed ${MAX_LIMIT}`,
-                    status: "Failure"
-                });
-            }
-        }
-
-        //Calculate skip
-        const skip = (page - 1) * limit;
-
-        if(!Number.isSafeInteger(skip)){
             return res.status(400).json({
-                message: "Invalid pagination values",
+
+                message: pagination.message,
+
                 status: "Failure"
             });
         }
 
-        //Notification filter
+
+        const {
+
+            page,
+
+            limit,
+
+            skip
+
+        } = pagination;
+
+
+        // ====================================================
+        // NOTIFICATION FILTER
+        // ====================================================
+
         const notificationFilter = {
+
             recipientId: userId
         };
 
-        //Get total notification count
-        const totalNotifications = await NotificationModel.countDocuments(notificationFilter);
 
-        // 8. Fetch notifications
-        const notifications =
-            await NotificationModel
+        // ====================================================
+        // FETCH NOTIFICATIONS AND TOTAL COUNT
+        // ====================================================
+
+        const [
+
+            totalNotifications,
+
+            notifications
+
+        ] = await Promise.all([
+
+            NotificationModel.countDocuments(
+                notificationFilter
+            ),
+
+            NotificationModel
                 .find(notificationFilter)
                 .select(
                     "_id senderId activityId type title message isRead createdAt updatedAt"
                 )
                 .sort({
+
                     createdAt: -1,
+
                     _id: -1
                 })
                 .skip(skip)
                 .limit(limit)
-                .lean();
+                .lean()
+        ]);
 
-        //Defensive database response validation
-        if (!Array.isArray(notifications)) {
+
+        // ====================================================
+        // VALIDATE DATABASE RESPONSE
+        // ====================================================
+
+        if (
+
+            !Array.isArray(notifications) ||
+
+            !Number.isSafeInteger(totalNotifications) ||
+
+            totalNotifications < 0
+
+        ) {
+
             return res.status(500).json({
-                message: "Invalid notification data returned from database",
+
+                message:
+                    "Invalid notification data returned from database",
+
                 status: "Failure"
             });
         }
 
-        //Calculate pagination information
-        const totalPages = totalNotifications === 0 ? 0 : Math.ceil(totalNotifications / limit);
 
-        const hasNextPage = page < totalPages;
+        // ====================================================
+        // CALCULATE PAGINATION INFORMATION
+        // ====================================================
 
-        const hasPreviousPage = page > 1 && totalPages > 0;
+        const totalPages =
+            totalNotifications === 0
 
-        //Send response
+                ? 0
+
+                : Math.ceil(totalNotifications / limit);
+
+
+        const hasNextPage =
+            page < totalPages;
+
+
+        const hasPreviousPage =
+            page > 1 && totalPages > 0;
+
+
+        // ====================================================
+        // RETURN NOTIFICATIONS
+        // ====================================================
+
         return res.status(200).json({
+
             message: "Notifications fetched successfully",
+
             status: "success",
+
             pagination: {
+
                 page,
+
                 limit,
+
                 totalNotifications,
+
                 totalPages,
+
                 hasNextPage,
+
                 hasPreviousPage
             },
+
             count: notifications.length,
+
             data: notifications
         });
-    }catch(err){
-        console.log("getMyNotificationsHandler error:",err);
 
-        // 12. Mongoose validation error
-        if(err instanceof mongoose.Error.ValidationError){
+
+    } catch (err) {
+
+        console.error(
+
+            "getMyNotificationsHandler error:",
+
+            err?.name || "UnknownError"
+        );
+
+
+        // Mongoose validation error.
+
+        if (err instanceof mongoose.Error.ValidationError) {
+
             return res.status(500).json({
+
                 message: "Notification data validation failed",
+
                 status: "Failure"
             });
         }
 
-        // 13. Mongoose cast error
-        if(err instanceof mongoose.Error.CastError){
+
+        // Mongoose cast error.
+
+        if (err instanceof mongoose.Error.CastError) {
+
             return res.status(500).json({
+
                 message: "Invalid notification data",
+
                 status: "Failure"
             });
         }
 
-        // 14. Generic database/server error
+
         return res.status(500).json({
+
             message: "Internal server error",
+
             status: "Failure"
         });
     }
 }
 
+
+// ============================================================
+// 8. NOTIFICATION STATUS HANDLER
+// ============================================================
+
 async function notificationStatusHandler(req, res) {
+
     try {
 
-        // --------------------------------------------------
-        // 1. Validate authenticated user
-        // --------------------------------------------------
+        // ====================================================
+        // VALIDATE AUTHENTICATED USER
+        // ====================================================
 
-        const userId = req.user?._id;
+        const userId =
+            validateAuthenticatedUser(req, res);
 
-        if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
+
+        if (!userId) {
+
+            return;
         }
 
 
-        // --------------------------------------------------
-        // 2. Fetch user's last notification seen timestamp
-        // --------------------------------------------------
+        // ====================================================
+        // FETCH USER'S LAST NOTIFICATION SEEN TIMESTAMP
+        // ====================================================
 
-        const user = await UserModel.findById(userId)
+        const user = await UserModel
+            .findById(userId)
             .select("_id lastNotificationSeenAt")
             .lean();
 
+
         if (!user) {
+
             return res.status(401).json({
+
                 message: "User no longer exists",
+
                 status: "Failure"
             });
         }
 
 
-        // --------------------------------------------------
-        // 3. Check whether new notifications exist
-        // --------------------------------------------------
+        // ====================================================
+        // CHECK WHETHER NEW NOTIFICATIONS EXIST
+        // ====================================================
 
-        let hasNewNotifications = false;
+        const hasNewNotifications =
+            await checkNewNotificationStatus(
 
-        if (user.lastNotificationSeenAt === null) {
+                userId,
 
-            // User has never opened the notification panel.
-            // Check whether at least one notification exists.
-
-            hasNewNotifications = await NotificationModel.exists({
-                recipientId: userId
-            });
-
-        } else {
-
-            // Only check for notifications created after
-            // the user's last seen timestamp.
-
-            hasNewNotifications = await NotificationModel.exists({
-                recipientId: userId,
-                createdAt: {
-                    $gt: user.lastNotificationSeenAt
-                }
-            });
-        }
+                user.lastNotificationSeenAt
+            );
 
 
-        // --------------------------------------------------
-        // 4. Return notification status
-        // --------------------------------------------------
+        // ====================================================
+        // RETURN NOTIFICATION STATUS
+        // ====================================================
 
         return res.status(200).json({
-            message: "Notification status fetched successfully",
+
+            message:
+                "Notification status fetched successfully",
+
             status: "Success",
+
             data: {
-                hasNewNotifications: Boolean(hasNewNotifications)
+
+                hasNewNotifications
             }
         });
 
+
     } catch (err) {
 
-        console.log("notificationStatusHandler error:", err);
+        console.error(
+
+            "notificationStatusHandler error:",
+
+            err?.name || "UnknownError"
+        );
+
 
         return res.status(500).json({
+
             message: "Internal server error.",
+
             status: "Failure"
         });
     }
 }
 
+
+// ============================================================
+// 9. MARK NOTIFICATIONS SEEN HANDLER
+// ============================================================
+
 // PATCH /api/notification/seen
+
 async function markNotificationsSeenHandler(req, res) {
+
     try {
 
-        // --------------------------------------------------
-        // 1. Validate authenticated user
-        // --------------------------------------------------
+        // ====================================================
+        // VALIDATE AUTHENTICATED USER
+        // ====================================================
 
-        const userId = req.user?._id;
+        const userId =
+            validateAuthenticatedUser(req, res);
 
-        if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
+
+        if (!userId) {
+
+            return;
         }
 
 
-        // --------------------------------------------------
-        // 2. Update notification seen timestamp
-        // --------------------------------------------------
+        // ====================================================
+        // GENERATE SERVER-SIDE TIMESTAMP
+        // ====================================================
+
+        /*
+            Never accept lastNotificationSeenAt from
+            the frontend.
+
+            The backend determines the current time.
+        */
 
         const currentTime = new Date();
 
-        const updatedUser = await UserModel.findByIdAndUpdate(
-            userId,
-            {
-                $set: {
-                    lastNotificationSeenAt: currentTime
+
+        // ====================================================
+        // UPDATE NOTIFICATION SEEN TIMESTAMP
+        // ====================================================
+
+        /*
+            $max prevents an older concurrent request
+            from overwriting a newer seen timestamp.
+        */
+
+        const updatedUser =
+            await UserModel.findByIdAndUpdate(
+
+                userId,
+
+                {
+
+                    $max: {
+
+                        lastNotificationSeenAt: currentTime
+                    }
+                },
+
+                {
+
+                    new: true,
+
+                    runValidators: true,
+
+                    upsert: false
                 }
-            },
-            {
-                new: true,
-                runValidators: true
-            }
-        )
-        .select("_id lastNotificationSeenAt")
-        .lean();
+            )
+            .select("_id lastNotificationSeenAt")
+            .lean();
 
 
-        // --------------------------------------------------
-        // 3. Verify user still exists
-        // --------------------------------------------------
+        // ====================================================
+        // VERIFY USER STILL EXISTS
+        // ====================================================
 
         if (!updatedUser) {
+
             return res.status(401).json({
+
                 message: "User no longer exists",
+
                 status: "Failure"
             });
         }
 
 
-        // --------------------------------------------------
-        // 4. Return updated status
-        // --------------------------------------------------
+        // ====================================================
+        // VALIDATE UPDATED TIMESTAMP
+        // ====================================================
+
+        if (
+
+            !(updatedUser.lastNotificationSeenAt instanceof Date) ||
+
+            !Number.isFinite(
+                updatedUser.lastNotificationSeenAt.getTime()
+            )
+
+        ) {
+
+            console.error(
+                "Invalid updated notification seen timestamp"
+            );
+
+
+            return res.status(500).json({
+
+                message: "Internal server error.",
+
+                status: "Failure"
+            });
+        }
+
+
+        // ====================================================
+        // EMIT REAL-TIME SEEN EVENT
+        // ====================================================
+
+        /*
+            The timestamp has been successfully saved.
+
+            Notify all connected devices belonging
+            to this authenticated user.
+        */
+
+        emitNotificationsSeenEvent(
+
+            userId,
+
+            updatedUser.lastNotificationSeenAt
+        );
+
+
+        // ====================================================
+        // RETURN SUCCESS RESPONSE
+        // ====================================================
 
         return res.status(200).json({
+
             message: "Notifications marked as seen",
+
             status: "Success",
+
             data: {
-                lastNotificationSeenAt: updatedUser.lastNotificationSeenAt
+
+                lastNotificationSeenAt:
+                    updatedUser.lastNotificationSeenAt
             }
         });
+
 
     } catch (err) {
 
-        console.log("markNotificationsSeenHandler error:", err);
+        console.error(
+
+            "markNotificationsSeenHandler error:",
+
+            err?.name || "UnknownError"
+        );
+
 
         return res.status(500).json({
+
             message: "Internal server error.",
+
             status: "Failure"
         });
     }
 }
 
-async function getNotificationHandler(req, res){
+
+// ============================================================
+// 10. GET INDIVIDUAL NOTIFICATION HANDLER
+// ============================================================
+
+async function getNotificationHandler(req, res) {
 
     try {
-        //Verify authenticated user
-        if (!req.user || !req.user._id) {
-            return res.status(401).json({
-                message: "Unauthorized access",
-                status: "Failure"
-            });
+
+        // ====================================================
+        // VALIDATE AUTHENTICATED USER
+        // ====================================================
+
+        const userId =
+            validateAuthenticatedUser(req, res);
+
+
+        if (!userId) {
+
+            return;
         }
 
-        //Validate authenticated user's ID
-        const userId = req.user._id;
-        if (!mongoose.Types.ObjectId.isValid(userId)) {
-            return res.status(401).json({
-                message: "Invalid authenticated user",
-                status: "Failure"
-            });
-        }
 
-        //Get notification ID from route parameters
-        const { notificationId } = req.params;
+        // ====================================================
+        // EXTRACT NOTIFICATION ID
+        // ====================================================
 
-        // 4. Validate notification ID
-        if (!notificationId || notificationId.trim() === "") {
+        const notificationId =
+            req.params?.notificationId;
+
+
+        // ====================================================
+        // VALIDATE NOTIFICATION ID
+        // ====================================================
+
+        if (
+
+            typeof notificationId !== "string" ||
+
+            notificationId.trim() === ""
+
+        ) {
+
             return res.status(400).json({
+
                 message: "Notification ID is required",
+
                 status: "Failure"
             });
         }
 
-        if (!mongoose.Types.ObjectId.isValid(notificationId)) {
+
+        if (!isValidObjectId(notificationId)) {
+
             return res.status(400).json({
+
                 message: "Invalid notification ID",
+
                 status: "Failure"
             });
         }
 
-        //Find notification belonging to authenticated user
+
+        // ====================================================
+        // FETCH NOTIFICATION BELONGING TO AUTHENTICATED USER
+        // ====================================================
+
         const notification =
             await NotificationModel.findOne({
+
                 _id: notificationId,
+
                 recipientId: userId
             })
             .select(
+
                 "_id recipientId senderId activityId type title message isRead createdAt updatedAt"
             )
             .populate({
+
                 path: "senderId",
-                select: "_id name email"
+
+                select: "_id name"
             })
             .populate({
+
                 path: "activityId",
-                select: "_id title description location activityDate activityDuration status"
+
+                select:
+                    "_id title description location activityDate activityDuration status"
             })
             .lean();
 
-        //Notification not found
-        if(!notification){
+
+        // ====================================================
+        // NOTIFICATION NOT FOUND
+        // ====================================================
+
+        if (!notification) {
+
             return res.status(404).json({
+
                 message: "Notification not found",
+
                 status: "Failure"
             });
         }
 
-        //Defensive validation of notification data
-        if (!notification._id || !notification.recipientId || !notification.type || !notification.title || !notification.message || typeof notification.isRead !== "boolean" || !notification.createdAt){
-            // console.error("Invalid notification data:",notification._id);
+
+        // ====================================================
+        // VALIDATE NOTIFICATION DATA
+        // ====================================================
+
+        if (
+
+            !notification._id ||
+
+            !notification.recipientId ||
+
+            typeof notification.type !== "string" ||
+
+            notification.type.trim() === "" ||
+
+            typeof notification.title !== "string" ||
+
+            notification.title.trim() === "" ||
+
+            typeof notification.message !== "string" ||
+
+            notification.message.trim() === "" ||
+
+            typeof notification.isRead !== "boolean" ||
+
+            !notification.createdAt
+
+        ) {
+
+            console.error(
+                "Invalid notification data returned from database"
+            );
+
+
             return res.status(500).json({
+
                 message: "Internal server error.",
+
                 status: "Failure"
             });
         }
 
-        //Verify notification belongs to authenticated user
-        if(notification.recipientId.toString() !== userId.toString()){
-            // console.error("Notification ownership validation failed:",notification._id);
+
+        // ====================================================
+        // VERIFY NOTIFICATION OWNERSHIP
+        // ====================================================
+
+        if (
+
+            notification.recipientId.toString() !==
+
+            userId.toString()
+
+        ) {
+
+            console.error(
+                "Notification ownership validation failed"
+            );
+
+
             return res.status(500).json({
+
                 message: "Internal server error.",
+
                 status: "Failure"
             });
         }
 
-        //Validate activity reference when required
-        if ([
-                "NEARBY_ACTIVITY",
-                "ACTIVITY_JOINED",
-                "ACTIVITY_COMPLETED"
-            ].includes(notification.type)){
-            if (!notification.activityId) {
-                console.error("Activity notification is missing activity reference:",notification._id);
-                return res.status(500).json({
-                    message: "Internal server error.",
-                    status: "Failure"
-                });
-            }
-        }
-        //Return notification
+
+        // ====================================================
+        // CHECK ACTIVITY REFERENCE
+        // ====================================================
+
+        /*
+            A notification may remain in the database
+            after its associated activity is deleted.
+
+            The notification itself is still valid.
+        */
+
+        const activityUnavailable =
+
+            ACTIVITY_NOTIFICATION_TYPES.includes(
+                notification.type
+            ) &&
+
+            !notification.activityId;
+
+
+        // ====================================================
+        // RETURN NOTIFICATION
+        // ====================================================
+
         return res.status(200).json({
+
             message: "Notification fetched successfully",
+
             status: "success",
-            data: notification
+
+            data: {
+
+                ...notification,
+
+                activityUnavailable
+            }
         });
-    }catch(err){
-        //Handle invalid ObjectId errors
-        if(err instanceof mongoose.Error.CastError){
+
+
+    } catch (err) {
+
+        console.error(
+
+            "getNotificationHandler error:",
+
+            err?.name || "UnknownError"
+        );
+
+
+        // Handle Mongoose cast errors.
+
+        if (err instanceof mongoose.Error.CastError) {
+
             return res.status(400).json({
+
                 message: "Invalid notification ID",
+
                 status: "Failure"
             });
         }
 
-        //Handle Mongoose validation errors
+
+        // Handle Mongoose validation errors.
+
         if (err instanceof mongoose.Error.ValidationError) {
-            // console.error("Notification validation error:",err);
+
             return res.status(500).json({
+
                 message: "Internal server error.",
+
                 status: "Failure"
             });
         }
 
-        //Handle unexpected/database errors
-        // console.error("getNotificationHandler error:",err);
+
         return res.status(500).json({
+
             message: "Internal server error.",
+
             status: "Failure"
         });
     }
 }
 
 
+// ============================================================
+// 11. EXPORT NOTIFICATION CONTROLLER HANDLERS
+// ============================================================
+
 module.exports = {
+
     getMyNotificationsHandler,
+
     notificationStatusHandler,
+
     markNotificationsSeenHandler,
+
     getNotificationHandler
 };
-
-
-// getMyNotificationsHandler
-// getUnreadNotificationsHandler
-// getNotificationHandler
-// markNotificationAsReadHandler
-// markAllNotificationsAsReadHandler
-
-// next idea 
-// first one i have to add a notification status handler whose jod is to tell that if the user had any new notification or not? -> In the architecture we're designing, the frontend should call notificationStatusHandler after a successful login.
-// second one is the mark notifications seen handler whose task is to update the notification seen time while the user **click on the bell icon**.
