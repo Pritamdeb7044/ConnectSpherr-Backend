@@ -1,7 +1,6 @@
 const jwt = require("jsonwebtoken");
 const cookie = require("cookie");
 const mongoose = require("mongoose");
-
 const UserModel = require("../Models/UserModel");
 
 
@@ -19,6 +18,38 @@ function createSocketAuthError(message, code, status = 401) {
     };
 
     return error;
+}
+
+
+// ============================================================
+// COOKIE PARSER COMPATIBILITY
+// ============================================================
+
+function parseAuthenticationCookies(cookieHeader) {
+
+    // Support newer versions of the cookie package.
+
+    if (typeof cookie.parseCookie === "function") {
+
+        return cookie.parseCookie(cookieHeader);
+    }
+
+
+    // Support older versions of the cookie package.
+
+    if (typeof cookie.parse === "function") {
+
+        return cookie.parse(cookieHeader);
+    }
+
+
+    // Neither parsing function is available.
+
+    throw createSocketAuthError(
+        "Authentication service is unavailable",
+        "AUTH_CONFIGURATION_ERROR",
+        503
+    );
 }
 
 
@@ -83,9 +114,28 @@ async function socketAuthMiddleware(socket, next) {
 
         try {
 
-            cookies = cookie.parse(cookieHeader);
+            cookies = parseAuthenticationCookies(cookieHeader);
 
         } catch (err) {
+
+            // Handle unavailable cookie parser separately.
+
+            if (err.data?.code === "AUTH_CONFIGURATION_ERROR") {
+
+                console.error(
+                    "Socket authentication: Cookie parser is unavailable"
+                );
+
+                return next(err);
+            }
+
+
+            // Log error information without exposing cookie values.
+
+            console.error(
+                "Socket authentication cookie parsing error:",
+                err.name
+            );
 
             return next(
                 createSocketAuthError(
@@ -100,7 +150,7 @@ async function socketAuthMiddleware(socket, next) {
         // 4. EXTRACT JWT TOKEN
         // ====================================================
 
-        const token = cookies.jwt;
+        const token = cookies?.jwt;
 
         if (
             typeof token !== "string" ||
@@ -134,7 +184,8 @@ async function socketAuthMiddleware(socket, next) {
 
         } catch (err) {
 
-            // Expired JWT token
+            // Expired JWT token.
+
             if (err.name === "TokenExpiredError") {
 
                 return next(
@@ -146,7 +197,8 @@ async function socketAuthMiddleware(socket, next) {
             }
 
 
-            // Token is not active yet
+            // Token is not active yet.
+
             if (err.name === "NotBeforeError") {
 
                 return next(
@@ -158,7 +210,8 @@ async function socketAuthMiddleware(socket, next) {
             }
 
 
-            // Malformed token or invalid signature
+            // Malformed token or invalid signature.
+
             if (err.name === "JsonWebTokenError") {
 
                 return next(
@@ -221,7 +274,6 @@ async function socketAuthMiddleware(socket, next) {
             .select("_id name")
             .lean();
 
-
         if (!user) {
 
             return next(
@@ -262,20 +314,20 @@ async function socketAuthMiddleware(socket, next) {
 
         /*
             Never attach the entire user document.
-
-            Passwords, OTPs, email addresses and other
-            unnecessary information should not be stored
-            inside the socket object.
+            Sensitive information such as passwords and OTPs
+            should not be stored inside the socket object.
         */
 
         socket.data.user = {
+
             _id: user._id.toString(),
+
             name: user.name
+
         };
 
 
-        // Store authenticated user ID separately
-        // for convenient room-based communication.
+        // Store authenticated user ID for private rooms.
 
         socket.data.userId = user._id.toString();
 
