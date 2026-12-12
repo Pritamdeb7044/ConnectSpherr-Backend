@@ -21,12 +21,15 @@ const SOCKET_EVENTS = Object.freeze({
 
     // Notification events
     NOTIFICATION_NEW: "notification:new",
+    NOTIFICATION_SEEN: "notification:seen",
+    NOTIFICATION_SYNC: "notification:sync",
+    NOTIFICATION_SYNC_REQUIRED: "notification:sync-required",
+
+    // Legacy notification constants
     NOTIFICATION_READ: "notification:read",
     NOTIFICATION_ALL_READ: "notification:all-read",
     NOTIFICATION_DELETED: "notification:deleted",
     NOTIFICATION_UNREAD_COUNT: "notification:unread-count",
-    NOTIFICATION_SYNC: "notification:sync",
-    NOTIFICATION_SYNC_REQUIRED: "notification:sync-required",
 
     // Session events
     SESSION_EXPIRED: "session:expired",
@@ -41,23 +44,29 @@ const SOCKET_EVENTS = Object.freeze({
 const RATE_LIMITS = Object.freeze({
 
     [SOCKET_EVENTS.LOCATION_UPDATE]: {
+
         maxRequests: 6,
+
         windowMs: 60 * 1000
     },
 
     [SOCKET_EVENTS.NOTIFICATION_SYNC]: {
+
         maxRequests: 5,
+
         windowMs: 60 * 1000
     },
 
     [SOCKET_EVENTS.SOCKET_PING]: {
+
         maxRequests: 10,
+
         windowMs: 60 * 1000
     }
 });
 
 
-// Minimum interval between successful location update attempts.
+// Minimum interval between location update attempts.
 
 const LOCATION_UPDATE_INTERVAL = 10 * 1000;
 
@@ -102,13 +111,17 @@ function sendSuccessResponse(
     acknowledgement
 ) {
 
+    if (!socket.connected) {
+        return;
+    }
+
     const response = {
 
         status: "success",
 
-        message: message,
+        message,
 
-        data: data,
+        data,
 
         timestamp: new Date().toISOString()
     };
@@ -135,6 +148,10 @@ function sendErrorResponse(
     error,
     acknowledgement
 ) {
+
+    if (!socket.connected) {
+        return;
+    }
 
     const response = {
 
@@ -192,11 +209,14 @@ function validateAuthenticatedSocket(socket) {
     const userId = socket.data?.userId;
 
 
-    // Validate user ID.
+    // Validate authenticated user ID.
 
     if (
+
         typeof userId !== "string" ||
+
         !mongoose.isObjectIdOrHexString(userId)
+
     ) {
 
         throw createSocketEventError(
@@ -212,22 +232,24 @@ function validateAuthenticatedSocket(socket) {
 
     // Validate JWT expiration.
 
-    const tokenExpiresAt = socket.data?.tokenExpiresAt;
+    const tokenExpiresAt =
+        socket.data?.tokenExpiresAt;
 
-
-    /*
-        Tokens without an expiration claim are temporarily
-        supported for compatibility with SocketAuthMiddleware.
-    */
 
     if (
+
         tokenExpiresAt !== null &&
+
         tokenExpiresAt !== undefined
+
     ) {
 
         if (
+
             !Number.isFinite(tokenExpiresAt) ||
+
             tokenExpiresAt <= Date.now()
+
         ) {
 
             throw createSocketEventError(
@@ -256,16 +278,16 @@ function checkEventRateLimit(socket, eventName) {
 
 
     if (!configuration) {
-
         return;
     }
 
 
-    // Initialize rate limit storage for this socket.
+    // Initialize per-socket rate limit storage.
 
     if (!socket.data.eventRateLimits) {
 
-        socket.data.eventRateLimits = Object.create(null);
+        socket.data.eventRateLimits =
+            Object.create(null);
     }
 
 
@@ -276,12 +298,15 @@ function checkEventRateLimit(socket, eventName) {
         socket.data.eventRateLimits[eventName];
 
 
-    // Create or reset the rate limit window.
+    // Initialize or reset the rate limit window.
 
     if (
+
         !eventState ||
+
         currentTime - eventState.windowStartedAt >=
             configuration.windowMs
+
     ) {
 
         eventState = {
@@ -300,8 +325,10 @@ function checkEventRateLimit(socket, eventName) {
     // Check maximum permitted requests.
 
     if (
+
         eventState.requestCount >=
         configuration.maxRequests
+
     ) {
 
         const retryAfterMs = Math.max(
@@ -325,6 +352,7 @@ function checkEventRateLimit(socket, eventName) {
             429,
 
             {
+
                 retryAfter: Math.ceil(
                     retryAfterMs / 1000
                 )
@@ -333,7 +361,7 @@ function checkEventRateLimit(socket, eventName) {
     }
 
 
-    // Count this request.
+    // Count the current request.
 
     eventState.requestCount += 1;
 }
@@ -348,9 +376,13 @@ function validateLocationPayload(payload) {
     // Payload must be a valid object.
 
     if (
+
         !payload ||
+
         typeof payload !== "object" ||
+
         Array.isArray(payload)
+
     ) {
 
         throw createSocketEventError(
@@ -362,7 +394,9 @@ function validateLocationPayload(payload) {
     }
 
 
-    // Reject unsupported fields.
+    // ========================================================
+    // REJECT UNSUPPORTED FIELDS
+    // ========================================================
 
     const allowedFields = new Set([
 
@@ -390,9 +424,13 @@ function validateLocationPayload(payload) {
 
 
     const {
+
         longitude,
+
         latitude,
+
         accuracy
+
     } = payload;
 
 
@@ -401,8 +439,11 @@ function validateLocationPayload(payload) {
     // ========================================================
 
     if (
+
         longitude === undefined ||
+
         longitude === null
+
     ) {
 
         throw createSocketEventError(
@@ -415,8 +456,11 @@ function validateLocationPayload(payload) {
 
 
     if (
+
         typeof longitude !== "number" ||
+
         !Number.isFinite(longitude)
+
     ) {
 
         throw createSocketEventError(
@@ -429,8 +473,11 @@ function validateLocationPayload(payload) {
 
 
     if (
+
         longitude < -180 ||
+
         longitude > 180
+
     ) {
 
         throw createSocketEventError(
@@ -447,8 +494,11 @@ function validateLocationPayload(payload) {
     // ========================================================
 
     if (
+
         latitude === undefined ||
+
         latitude === null
+
     ) {
 
         throw createSocketEventError(
@@ -461,8 +511,11 @@ function validateLocationPayload(payload) {
 
 
     if (
+
         typeof latitude !== "number" ||
+
         !Number.isFinite(latitude)
+
     ) {
 
         throw createSocketEventError(
@@ -475,8 +528,11 @@ function validateLocationPayload(payload) {
 
 
     if (
+
         latitude < -90 ||
+
         latitude > 90
+
     ) {
 
         throw createSocketEventError(
@@ -489,15 +545,25 @@ function validateLocationPayload(payload) {
 
 
     // ========================================================
-    // OPTIONAL LOCATION ACCURACY VALIDATION
+    // OPTIONAL GPS ACCURACY VALIDATION
     // ========================================================
 
-    if (accuracy !== undefined) {
+    if (
+
+        accuracy !== undefined &&
+
+        accuracy !== null
+
+    ) {
 
         if (
+
             typeof accuracy !== "number" ||
+
             !Number.isFinite(accuracy) ||
+
             accuracy < 0
+
         ) {
 
             throw createSocketEventError(
@@ -534,7 +600,6 @@ function checkLocationUpdateCooldown(socket) {
 
 
     if (!Number.isFinite(lastLocationUpdateAt)) {
-
         return;
     }
 
@@ -558,6 +623,7 @@ function checkLocationUpdateCooldown(socket) {
             429,
 
             {
+
                 retryAfter: Math.ceil(
                     retryAfterMs / 1000
                 )
@@ -579,13 +645,17 @@ async function handleLocationUpdate(
 
     try {
 
-        // Validate authenticated user.
+        // ====================================================
+        // VALIDATE AUTHENTICATED USER
+        // ====================================================
 
         const userId =
             validateAuthenticatedSocket(socket);
 
 
-        // Check rate limit.
+        // ====================================================
+        // CHECK RATE LIMIT
+        // ====================================================
 
         checkEventRateLimit(
 
@@ -595,13 +665,17 @@ async function handleLocationUpdate(
         );
 
 
-        // Validate incoming location data.
+        // ====================================================
+        // VALIDATE LOCATION PAYLOAD
+        // ====================================================
 
         const validatedLocation =
             validateLocationPayload(payload);
 
 
-        // Prevent overlapping location updates.
+        // ====================================================
+        // PREVENT OVERLAPPING LOCATION UPDATES
+        // ====================================================
 
         if (socket.data.locationUpdateInProgress) {
 
@@ -616,19 +690,27 @@ async function handleLocationUpdate(
         }
 
 
-        // Check minimum update interval.
+        // ====================================================
+        // CHECK MINIMUM UPDATE INTERVAL
+        // ====================================================
 
         checkLocationUpdateCooldown(socket);
 
 
         const {
+
             longitude,
+
             latitude,
+
             accuracy
+
         } = validatedLocation;
 
 
-        // Lock location update operation.
+        // ====================================================
+        // LOCK LOCATION UPDATE OPERATION
+        // ====================================================
 
         socket.data.locationUpdateInProgress = true;
 
@@ -637,10 +719,14 @@ async function handleLocationUpdate(
 
         try {
 
-            const updatedAt = new Date();
+            // Use server-generated timestamp.
+
+            const currentTime = new Date();
 
 
-            // Update only the authenticated user's location.
+            // ================================================
+            // UPDATE AUTHENTICATED USER'S LOCATION
+            // ================================================
 
             const updatedUser = await UserModel
                 .findByIdAndUpdate(
@@ -648,6 +734,7 @@ async function handleLocationUpdate(
                     userId,
 
                     {
+
                         $set: {
 
                             location: {
@@ -655,16 +742,29 @@ async function handleLocationUpdate(
                                 type: "Point",
 
                                 coordinates: [
+
                                     longitude,
+
                                     latitude
                                 ]
                             },
 
-                            updatedAt: updatedAt
+                            // Dedicated location timestamp.
+
+                            locationUpdatedAt: currentTime,
+
+                            // GPS accuracy in metres.
+
+                            locationAccuracy: accuracy,
+
+                            // General account update timestamp.
+
+                            updatedAt: currentTime
                         }
                     },
 
                     {
+
                         new: true,
 
                         runValidators: true,
@@ -672,11 +772,17 @@ async function handleLocationUpdate(
                         upsert: false
                     }
                 )
-                .select("_id location updatedAt")
+                .select(
+
+                    "_id location locationUpdatedAt locationAccuracy updatedAt"
+
+                )
                 .lean();
 
 
-            // Verify user still exists.
+            // ================================================
+            // VERIFY USER STILL EXISTS
+            // ================================================
 
             if (!updatedUser) {
 
@@ -691,12 +797,16 @@ async function handleLocationUpdate(
             }
 
 
-            // Revalidate connection after database operation.
+            // ================================================
+            // REVALIDATE AUTHENTICATED CONNECTION
+            // ================================================
 
             validateAuthenticatedSocket(socket);
 
 
-            // Return successful location update.
+            // ================================================
+            // SEND SUCCESSFUL LOCATION UPDATE RESPONSE
+            // ================================================
 
             sendSuccessResponse(
 
@@ -707,9 +817,13 @@ async function handleLocationUpdate(
                 "Location updated successfully",
 
                 {
+
                     location: updatedUser.location,
 
-                    accuracy: accuracy,
+                    accuracy: updatedUser.locationAccuracy,
+
+                    locationUpdatedAt:
+                        updatedUser.locationUpdatedAt,
 
                     updatedAt: updatedUser.updatedAt
                 },
@@ -720,9 +834,13 @@ async function handleLocationUpdate(
 
         } finally {
 
-            // Always release the location update lock.
+            // Always release the operation lock.
 
-            socket.data.locationUpdateInProgress = false;
+            if (socket.connected) {
+
+                socket.data.locationUpdateInProgress =
+                    false;
+            }
         }
 
 
@@ -749,18 +867,24 @@ async function handleLocationUpdate(
 function validateEmptyPayload(payload) {
 
     if (
-        payload === undefined ||
-        payload === null
-    ) {
 
+        payload === undefined ||
+
+        payload === null
+
+    ) {
         return;
     }
 
 
     if (
+
         typeof payload !== "object" ||
+
         Array.isArray(payload) ||
+
         Object.keys(payload).length > 0
+
     ) {
 
         throw createSocketEventError(
@@ -808,9 +932,11 @@ function handleNotificationSync(
         /*
             MongoDB remains the source of truth.
 
-            The frontend should use existing notification
-            REST APIs to retrieve missed notifications
-            and the latest unread count.
+            The frontend should use the existing REST APIs:
+
+            GET /api/notification
+
+            GET /api/notification/status
 
             We do not duplicate notification controller
             logic inside this socket handler.
@@ -826,9 +952,10 @@ function handleNotificationSync(
             "Notification synchronization requested",
 
             {
+
                 refreshNotifications: true,
 
-                refreshUnreadCount: true
+                refreshNotificationStatus: true
             },
 
             acknowledgement
@@ -892,6 +1019,7 @@ function handleSocketPing(
             "Socket connection is active",
 
             {
+
                 connected: true,
 
                 serverTime: new Date().toISOString()
@@ -934,17 +1062,24 @@ function handleSocketEventError(
     // Handle expected application errors.
 
     if (
+
         typeof error?.code === "string" &&
+
         Number.isInteger(error?.status) &&
+
         error.status >= 400 &&
+
         error.status < 500
+
     ) {
 
         responseError = error;
 
+
     } else {
 
-        // Log unexpected errors without exposing sensitive data.
+        // Log unexpected errors without exposing
+        // sensitive user information.
 
         console.error(
 
@@ -970,7 +1105,6 @@ function handleSocketEventError(
 
 
     if (!socket.connected) {
-
         return;
     }
 
@@ -989,7 +1123,9 @@ function handleSocketEventError(
     );
 
 
-    // Handle expired sessions.
+    // ========================================================
+    // HANDLE EXPIRED SESSIONS
+    // ========================================================
 
     if (responseError.code === "TOKEN_EXPIRED") {
 
@@ -998,6 +1134,7 @@ function handleSocketEventError(
             SOCKET_EVENTS.SESSION_EXPIRED,
 
             {
+
                 code: "TOKEN_EXPIRED",
 
                 message: responseError.message
@@ -1011,7 +1148,9 @@ function handleSocketEventError(
     }
 
 
-    // Disconnect invalid or deleted users.
+    // ========================================================
+    // DISCONNECT INVALID OR DELETED USERS
+    // ========================================================
 
     if (
 
@@ -1026,6 +1165,7 @@ function handleSocketEventError(
             SOCKET_EVENTS.SESSION_TERMINATED,
 
             {
+
                 code: responseError.code,
 
                 message: responseError.message
@@ -1139,6 +1279,7 @@ function registerEvent(socket, eventName, handler) {
         // Catch unexpected asynchronous handler failures.
 
         Promise.resolve()
+
             .then(() => {
 
                 return handler(
@@ -1150,6 +1291,7 @@ function registerEvent(socket, eventName, handler) {
                     acknowledgement
                 );
             })
+
             .catch(error => {
 
                 handleSocketEventError(
@@ -1176,8 +1318,11 @@ function registerSocketEvents(io, socket) {
     // Validate Socket.IO server.
 
     if (
+
         !io ||
+
         typeof io.to !== "function"
+
     ) {
 
         throw new Error(
@@ -1189,9 +1334,13 @@ function registerSocketEvents(io, socket) {
     // Validate socket.
 
     if (
+
         !socket ||
+
         typeof socket.on !== "function" ||
+
         typeof socket.emit !== "function"
+
     ) {
 
         throw new Error(
@@ -1213,9 +1362,12 @@ function registerSocketEvents(io, socket) {
     }
 
 
-    // Initialize per-socket event state.
+    // ========================================================
+    // INITIALIZE PER-SOCKET EVENT STATE
+    // ========================================================
 
-    socket.data.eventRateLimits = Object.create(null);
+    socket.data.eventRateLimits =
+        Object.create(null);
 
     socket.data.lastLocationUpdateAt = null;
 
@@ -1277,6 +1429,8 @@ function registerSocketEvents(io, socket) {
         delete socket.data.locationUpdateInProgress;
     });
 
+
+    // Mark socket as registered.
 
     registeredSockets.add(socket);
 

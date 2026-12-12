@@ -1,9 +1,15 @@
 const { Server } = require("socket.io");
+
 const mongoose = require("mongoose");
 
 const {
     socketAuthMiddleware
 } = require("../Middleware/SocketAuthMiddleware");
+
+const {
+    SOCKET_EVENTS,
+    registerSocketEvents
+} = require("./SocketEvents");
 
 
 // ============================================================
@@ -41,8 +47,10 @@ function getUserRoom(userId) {
         throw new Error("Invalid user ID");
     }
 
+
     const normalizedUserId =
         new mongoose.Types.ObjectId(userId).toString();
+
 
     return `user:${normalizedUserId}`;
 }
@@ -52,34 +60,46 @@ function getUserRoom(userId) {
 // 4. VALIDATE EVENT NAME
 // ============================================================
 
+const RESERVED_EVENTS = new Set([
+
+    "connect",
+
+    "connect_error",
+
+    "disconnect",
+
+    "disconnecting",
+
+    "newListener",
+
+    "removeListener"
+]);
+
+
 function validateEventName(eventName) {
 
     if (
+
         typeof eventName !== "string" ||
+
         eventName.trim().length === 0 ||
+
         eventName !== eventName.trim() ||
+
         eventName.length > 100
+
     ) {
 
         throw new Error("Invalid socket event name");
     }
 
 
-    // Reserved Socket.IO event names.
+    // Prevent emission of reserved Socket.IO events.
 
-    const reservedEvents = new Set([
-        "connect",
-        "connect_error",
-        "disconnect",
-        "disconnecting",
-        "newListener",
-        "removeListener"
-    ]);
-
-
-    if (reservedEvents.has(eventName)) {
+    if (RESERVED_EVENTS.has(eventName)) {
 
         throw new Error(
+
             "Reserved Socket.IO event name cannot be emitted"
         );
     }
@@ -93,12 +113,14 @@ function validateEventName(eventName) {
 function getAllowedOrigins() {
 
     /*
-        Multiple origins can be configured using
-        comma-separated environment variable values.
+        Multiple frontend origins can be configured
+        using comma-separated environment variables.
     */
 
     const configuredOrigins = (
+
         process.env.FRONTEND_URL || ""
+
     )
         .split(",")
         .map(origin => origin.trim())
@@ -108,27 +130,36 @@ function getAllowedOrigins() {
     const allowedOrigins = new Set();
 
 
-    // Allow local frontend during development.
+    // ========================================================
+    // DEVELOPMENT FRONTEND ORIGINS
+    // ========================================================
 
     if (process.env.NODE_ENV !== "production") {
 
-        allowedOrigins.add("http://localhost:3000");
+        allowedOrigins.add(
+            "http://localhost:3000"
+        );
 
-        allowedOrigins.add("http://127.0.0.1:3000");
+        allowedOrigins.add(
+            "http://127.0.0.1:3000"
+        );
     }
 
 
-    // Validate configured frontend origins.
+    // ========================================================
+    // VALIDATE CONFIGURED FRONTEND ORIGINS
+    // ========================================================
 
     for (const origin of configuredOrigins) {
 
         let parsedURL;
 
+
         try {
 
             parsedURL = new URL(origin);
 
-        } catch (err) {
+        } catch (error) {
 
             throw new Error(
                 `Invalid frontend origin: ${origin}`
@@ -136,37 +167,58 @@ function getAllowedOrigins() {
         }
 
 
+        // Only HTTP and HTTPS are supported.
+
         if (
+
             parsedURL.protocol !== "http:" &&
+
             parsedURL.protocol !== "https:"
+
         ) {
 
             throw new Error(
+
                 "Frontend origin must use HTTP or HTTPS"
             );
         }
 
 
+        // Reject credentials, paths and query parameters.
+
         if (
+
             parsedURL.username ||
+
             parsedURL.password ||
+
             parsedURL.pathname !== "/" ||
+
             parsedURL.search ||
+
             parsedURL.hash
+
         ) {
 
             throw new Error(
+
                 "Frontend origin must not contain credentials, paths or query parameters"
             );
         }
 
 
+        // Production frontend must use HTTPS.
+
         if (
+
             process.env.NODE_ENV === "production" &&
+
             parsedURL.protocol !== "https:"
+
         ) {
 
             throw new Error(
+
                 "Production frontend origin must use HTTPS"
             );
         }
@@ -176,11 +228,14 @@ function getAllowedOrigins() {
     }
 
 
-    // Prevent accidental insecure production configuration.
+    // ========================================================
+    // PREVENT INVALID PRODUCTION CONFIGURATION
+    // ========================================================
 
     if (allowedOrigins.size === 0) {
 
         throw new Error(
+
             "No allowed frontend origins configured"
         );
     }
@@ -196,19 +251,22 @@ function getAllowedOrigins() {
 
 function handleSocketSessionExpiration(socket) {
 
-    const tokenExpiresAt = socket.data.tokenExpiresAt;
+    const tokenExpiresAt =
+        socket.data.tokenExpiresAt;
 
 
     /*
-        Existing JWTs without an expiration claim are
-        temporarily supported for compatibility.
-
-        We should eventually enforce expiration in both
-        HTTP and Socket.IO authentication.
+        Existing JWTs without an expiration claim
+        are temporarily supported for compatibility.
     */
 
-    if (tokenExpiresAt === null ||
-        tokenExpiresAt === undefined) {
+    if (
+
+        tokenExpiresAt === null ||
+
+        tokenExpiresAt === undefined
+
+    ) {
 
         return;
     }
@@ -217,7 +275,9 @@ function handleSocketSessionExpiration(socket) {
     let expirationTimer = null;
 
 
-    // Clear timer when socket disconnects.
+    // ========================================================
+    // CLEAN UP EXPIRATION TIMER ON DISCONNECTION
+    // ========================================================
 
     socket.once("disconnect", () => {
 
@@ -230,9 +290,11 @@ function handleSocketSessionExpiration(socket) {
     });
 
 
-    function scheduleExpiration() {
+    // ========================================================
+    // SCHEDULE SESSION EXPIRATION
+    // ========================================================
 
-        // Socket may already have disconnected.
+    function scheduleExpiration() {
 
         if (!socket.connected) {
 
@@ -244,20 +306,30 @@ function handleSocketSessionExpiration(socket) {
             tokenExpiresAt - Date.now();
 
 
-        // Token has expired.
+        // ====================================================
+        // HANDLE EXPIRED TOKEN
+        // ====================================================
 
         if (
+
             !Number.isFinite(remainingTime) ||
+
             remainingTime <= 0
+
         ) {
 
-            socket.emit("session:expired", {
+            socket.emit(
 
-                code: "TOKEN_EXPIRED",
+                SOCKET_EVENTS.SESSION_EXPIRED,
 
-                message:
-                    "Your session has expired. Please log in again."
-            });
+                {
+
+                    code: "TOKEN_EXPIRED",
+
+                    message:
+                        "Your session has expired. Please log in again."
+                }
+            );
 
 
             socket.disconnect(true);
@@ -266,18 +338,26 @@ function handleSocketSessionExpiration(socket) {
         }
 
 
+        // ====================================================
+        // SCHEDULE EXPIRATION TIMER
+        // ====================================================
+
         /*
-            Node.js does not support timers larger
+            Node.js does not support timers greater
             than 2147483647 milliseconds.
 
-            Schedule long sessions in smaller intervals.
+            Longer sessions are scheduled in
+            smaller intervals.
         */
 
         expirationTimer = setTimeout(
 
             scheduleExpiration,
 
-            Math.min(remainingTime, MAX_TIMEOUT)
+            Math.min(
+                remainingTime,
+                MAX_TIMEOUT
+            )
         );
 
 
@@ -297,42 +377,60 @@ function handleSocketSessionExpiration(socket) {
 
 function initializeSocketServer(httpServer) {
 
-    // Validate HTTP server.
+    // ========================================================
+    // VALIDATE HTTP SERVER
+    // ========================================================
 
     if (
+
         !httpServer ||
+
         typeof httpServer.on !== "function" ||
+
         typeof httpServer.listen !== "function"
+
     ) {
 
         throw new Error(
+
             "A valid HTTP server is required"
         );
     }
 
 
+    // Prevent initialization during shutdown.
+
     if (shutdownPromise) {
 
         throw new Error(
+
             "Socket.IO server is shutting down"
         );
     }
 
 
-    // Prevent duplicate server initialization.
+    // ========================================================
+    // PREVENT DUPLICATE INITIALIZATION
+    // ========================================================
 
     if (io) {
 
         if (io.httpServer !== httpServer) {
 
             throw new Error(
+
                 "Socket.IO is already attached to another HTTP server"
             );
         }
 
+
         return io;
     }
 
+
+    // ========================================================
+    // GET ALLOWED FRONTEND ORIGINS
+    // ========================================================
 
     const allowedOrigins = getAllowedOrigins();
 
@@ -357,19 +455,29 @@ function initializeSocketServer(httpServer) {
             origin: (origin, callback) => {
 
                 if (
+
                     typeof origin === "string" &&
+
                     allowedOrigins.has(origin)
+
                 ) {
 
                     return callback(null, true);
                 }
 
+
                 return callback(
+
                     new Error("Origin not allowed")
                 );
             },
 
-            methods: ["GET", "POST"],
+            methods: [
+
+                "GET",
+
+                "POST"
+            ],
 
             credentials: true
         },
@@ -391,9 +499,13 @@ function initializeSocketServer(httpServer) {
 
             const origin = req.headers.origin;
 
+
             const isAllowed =
+
                 typeof origin === "string" &&
+
                 allowedOrigins.has(origin);
+
 
             return callback(null, isAllowed);
         },
@@ -404,7 +516,9 @@ function initializeSocketServer(httpServer) {
         // ====================================================
 
         transports: [
+
             "websocket",
+
             "polling"
         ],
 
@@ -413,12 +527,7 @@ function initializeSocketServer(httpServer) {
         // HEARTBEAT CONFIGURATION
         // ====================================================
 
-        // Server sends heartbeat every 25 seconds.
-
         pingInterval: 25000,
-
-
-        // Client must respond within 20 seconds.
 
         pingTimeout: 20000,
 
@@ -431,10 +540,8 @@ function initializeSocketServer(httpServer) {
 
 
         // ====================================================
-        // PAYLOAD SIZE LIMIT
+        // MAXIMUM INCOMING PAYLOAD SIZE
         // ====================================================
-
-        // Maximum incoming message size: 100 KB.
 
         maxHttpBufferSize: 100 * 1024,
 
@@ -446,7 +553,7 @@ function initializeSocketServer(httpServer) {
         perMessageDeflate: false,
 
 
-        // Do not serve the Socket.IO browser client script.
+        // Do not serve Socket.IO browser client script.
 
         serveClient: false
     });
@@ -477,23 +584,12 @@ function initializeSocketServer(httpServer) {
             if (!isValidUserId(userId)) {
 
                 console.error(
+
                     "Socket connection rejected: Invalid authenticated user"
                 );
 
+
                 socket.disconnect(true);
-
-                return;
-            }
-
-
-            // ================================================
-            // HANDLE SESSION EXPIRATION
-            // ================================================
-
-            handleSocketSessionExpiration(socket);
-
-
-            if (!socket.connected) {
 
                 return;
             }
@@ -506,9 +602,13 @@ function initializeSocketServer(httpServer) {
             socket.on("disconnect", (reason) => {
 
                 console.log(
+
                     "Socket disconnected:",
+
                     socket.id,
+
                     "| Reason:",
+
                     reason
                 );
             });
@@ -518,15 +618,32 @@ function initializeSocketServer(httpServer) {
             // HANDLE SOCKET ERRORS
             // ================================================
 
-            socket.on("error", (err) => {
+            socket.on("error", (error) => {
 
                 console.error(
+
                     "Socket error:",
+
                     socket.id,
+
                     "|",
-                    err?.name || "UnknownError"
+
+                    error?.name || "UnknownError"
                 );
             });
+
+
+            // ================================================
+            // HANDLE JWT SESSION EXPIRATION
+            // ================================================
+
+            handleSocketSessionExpiration(socket);
+
+
+            if (!socket.connected) {
+
+                return;
+            }
 
 
             // ================================================
@@ -537,10 +654,10 @@ function initializeSocketServer(httpServer) {
 
 
             /*
-                Room membership is determined by the
-                authenticated JWT.
+                Room membership is determined by
+                the authenticated JWT.
 
-                Never accept the user ID or room name
+                Never accept the room name or user ID
                 directly from the client.
             */
 
@@ -554,52 +671,105 @@ function initializeSocketServer(httpServer) {
 
 
             // ================================================
+            // REGISTER CUSTOM SOCKET EVENTS
+            // ================================================
+
+            /*
+                IMPORTANT:
+
+                Register all incoming socket events
+                before emitting socket:ready.
+
+                The frontend LocationContext starts
+                location synchronization when it
+                receives socket:ready.
+            */
+
+            registerSocketEvents(io, socket);
+
+
+            if (!socket.connected) {
+
+                return;
+            }
+
+
+            // ================================================
             // CONNECTION SUCCESS LOG
             // ================================================
 
             console.log(
+
                 "Socket connected:",
+
+                socket.id
+            );
+
+
+            console.log(
+
+                "Custom socket events registered:",
+
                 socket.id
             );
 
 
             // ================================================
-            // SEND CONNECTION ACKNOWLEDGEMENT
+            // SEND CONNECTION READY EVENT
             // ================================================
 
-            socket.emit("socket:ready", {
+            socket.emit(
 
-                status: "success",
+                SOCKET_EVENTS.SOCKET_READY,
 
-                message:
-                    "Real-time notification connection established",
+                {
 
-                connectedAt: new Date().toISOString()
-            });
+                    status: "success",
 
+                    message:
+                        "Real-time notification connection established",
 
-            // ================================================
-            // REGISTER CUSTOM SOCKET EVENTS
-            // ================================================
-
-            /*
-                SocketEvents.js will be integrated here
-                after we implement that file.
-
-                Example:
-
-                registerSocketEvents(io, socket);
-            */
-
-
-        } catch (err) {
-
-            console.error(
-                "Socket connection initialization error:",
-                err?.name || "UnknownError"
+                    connectedAt:
+                        new Date().toISOString()
+                }
             );
 
-            socket.disconnect(true);
+
+        } catch (error) {
+
+            console.error(
+
+                "Socket connection initialization error:",
+
+                error?.name || "UnknownError"
+            );
+
+
+            if (socket.connected) {
+
+                socket.emit(
+
+                    SOCKET_EVENTS.SOCKET_ERROR,
+
+                    {
+
+                        status: "failure",
+
+                        code: "SOCKET_INITIALIZATION_FAILED",
+
+                        statusCode: 500,
+
+                        message:
+                            "Unable to initialize real-time connection",
+
+                        timestamp:
+                            new Date().toISOString()
+                    }
+                );
+
+
+                socket.disconnect(true);
+            }
         }
     });
 
@@ -608,17 +778,21 @@ function initializeSocketServer(httpServer) {
     // 10. HANDLE ENGINE.IO CONNECTION ERRORS
     // ========================================================
 
-    io.engine.on("connection_error", (err) => {
+    io.engine.on("connection_error", (error) => {
 
         console.error(
+
             "Socket handshake error:",
-            err.code,
-            err.message
+
+            error.code,
+
+            error.message
         );
     });
 
 
     console.log(
+
         "Socket.IO server initialized successfully"
     );
 
@@ -636,9 +810,11 @@ function getIO() {
     if (!io || shutdownPromise) {
 
         throw new Error(
+
             "Socket.IO server is not available"
         );
     }
+
 
     return io;
 }
@@ -650,7 +826,12 @@ function getIO() {
 
 function isSocketServerInitialized() {
 
-    return io !== null && shutdownPromise === null;
+    return (
+
+        io !== null &&
+
+        shutdownPromise === null
+    );
 }
 
 
@@ -658,7 +839,11 @@ function isSocketServerInitialized() {
 // 13. SEND EVENT TO A SINGLE USER
 // ============================================================
 
-function emitToUser(userId, eventName, payload) {
+function emitToUser(
+    userId,
+    eventName,
+    payload
+) {
 
     try {
 
@@ -675,7 +860,7 @@ function emitToUser(userId, eventName, payload) {
         validateEventName(eventName);
 
 
-        // Get Socket.IO server.
+        // Get Socket.IO server instance.
 
         const socketServer = getIO();
 
@@ -685,21 +870,26 @@ function emitToUser(userId, eventName, payload) {
         const userRoom = getUserRoom(userId);
 
 
-        // Emit event to all connected devices of user.
+        // Emit event to all connected devices
+        // belonging to the specified user.
 
         socketServer
+
             .to(userRoom)
+
             .emit(eventName, payload);
 
 
         return true;
 
 
-    } catch (err) {
+    } catch (error) {
 
         console.error(
+
             "emitToUser error:",
-            err.message
+
+            error.message
         );
 
 
@@ -718,52 +908,77 @@ function emitToUser(userId, eventName, payload) {
 // 14. SEND EVENT TO MULTIPLE USERS
 // ============================================================
 
-function emitToUsers(userIds, eventName, payload) {
+function emitToUsers(
+    userIds,
+    eventName,
+    payload
+) {
 
     try {
 
         // Validate recipient array.
 
         if (
+
             !Array.isArray(userIds) ||
+
             userIds.length === 0
+
         ) {
 
             return false;
         }
 
 
+        // Validate event name.
+
         validateEventName(eventName);
 
+
+        // Get Socket.IO server instance.
 
         const socketServer = getIO();
 
 
-        // Validate and remove duplicate recipient rooms.
+        // ====================================================
+        // GENERATE UNIQUE PRIVATE USER ROOMS
+        // ====================================================
 
         const userRooms = [
+
             ...new Set(
-                userIds.map(userId => getUserRoom(userId))
+
+                userIds.map(
+
+                    userId => getUserRoom(userId)
+                )
             )
         ];
 
 
-        // Broadcast only to the selected private rooms.
+        // ====================================================
+        // EMIT ONLY TO SELECTED USERS
+        // ====================================================
 
         socketServer
+
             .to(userRooms)
+
             .emit(eventName, payload);
 
 
         return true;
 
 
-    } catch (err) {
+    } catch (error) {
 
         console.error(
+
             "emitToUsers error:",
-            err.message
+
+            error.message
         );
+
 
         return false;
     }
@@ -783,7 +998,9 @@ async function isUserOnline(userId) {
 
 
     const connectedSockets = await socketServer
+
         .in(userRoom)
+
         .allSockets();
 
 
@@ -804,7 +1021,9 @@ async function getUserConnectionCount(userId) {
 
 
     const connectedSockets = await socketServer
+
         .in(userRoom)
+
         .allSockets();
 
 
@@ -826,35 +1045,51 @@ function disconnectUserSockets(userId) {
         const userRoom = getUserRoom(userId);
 
 
-        // Notify connected devices.
+        // ====================================================
+        // NOTIFY ALL CONNECTED DEVICES
+        // ====================================================
 
         socketServer
+
             .to(userRoom)
-            .emit("session:terminated", {
 
-                code: "SESSION_TERMINATED",
+            .emit(
 
-                message:
-                    "Your real-time session has been terminated"
-            });
+                SOCKET_EVENTS.SESSION_TERMINATED,
+
+                {
+
+                    code: "SESSION_TERMINATED",
+
+                    message:
+                        "Your real-time session has been terminated"
+                }
+            );
 
 
-        // Disconnect all sockets belonging to this user.
+        // ====================================================
+        // DISCONNECT ALL USER SOCKETS
+        // ====================================================
 
         socketServer
+
             .in(userRoom)
+
             .disconnectSockets(true);
 
 
         return true;
 
 
-    } catch (err) {
+    } catch (error) {
 
         console.error(
+
             "disconnectUserSockets error:",
-            err.message
+
+            error.message
         );
+
 
         return false;
     }
@@ -875,6 +1110,8 @@ function closeSocketServer() {
     }
 
 
+    // Socket server is not initialized.
+
     if (!io) {
 
         return Promise.resolve();
@@ -884,14 +1121,22 @@ function closeSocketServer() {
     const socketServer = io;
 
 
+    // ========================================================
+    // CLOSE SOCKET.IO SERVER
+    // ========================================================
+
     shutdownPromise = Promise.resolve()
+
         .then(() => socketServer.close())
+
         .then(() => {
 
             console.log(
+
                 "Socket.IO server closed successfully"
             );
         })
+
         .finally(() => {
 
             io = null;

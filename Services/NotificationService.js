@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 
 const NotificationModel = require("../Models/NotificationModel");
+
 const UserModel = require("../Models/UserModel");
 
 const {
@@ -16,7 +17,30 @@ const {
 // 1. NOTIFICATION CONFIGURATION
 // ============================================================
 
-const NEARBY_NOTIFICATION_RADIUS = 500;
+const DEFAULT_NOTIFICATION_RADIUS = 500;
+
+const MAX_NOTIFICATION_RADIUS = 5000;
+
+const NOTIFICATION_BATCH_SIZE = 500;
+
+
+const NEARBY_NOTIFICATION_RADIUS = Number(
+    process.env.NEARBY_NOTIFICATION_RADIUS ??
+    DEFAULT_NOTIFICATION_RADIUS
+);
+
+
+// Validate environment configuration.
+
+if (
+    !Number.isInteger(NEARBY_NOTIFICATION_RADIUS) ||
+    NEARBY_NOTIFICATION_RADIUS <= 0 ||
+    NEARBY_NOTIFICATION_RADIUS > MAX_NOTIFICATION_RADIUS
+) {
+    throw new Error(
+        "NEARBY_NOTIFICATION_RADIUS must be an integer between 1 and 5000 metres"
+    );
+}
 
 
 const NOTIFICATION_TYPES = Object.freeze({
@@ -30,7 +54,7 @@ const NOTIFICATION_TYPES = Object.freeze({
 
 
 // ============================================================
-// 2. HELPER: VALIDATE OBJECT ID
+// 2. VALIDATE OBJECT ID
 // ============================================================
 
 const isValidObjectId = (id) => {
@@ -40,7 +64,7 @@ const isValidObjectId = (id) => {
 
 
 // ============================================================
-// 3. HELPER: NORMALIZE OBJECT ID
+// 3. NORMALIZE OBJECT ID
 // ============================================================
 
 const normalizeObjectId = (id) => {
@@ -55,22 +79,51 @@ const normalizeObjectId = (id) => {
 
 
 // ============================================================
-// 4. HELPER: VALIDATE NON-EMPTY STRING
+// 4. VALIDATE NON-EMPTY STRING
 // ============================================================
 
 const isNonEmptyString = (value) => {
 
     return (
-
         typeof value === "string" &&
-
         value.trim().length > 0
     );
 };
 
 
 // ============================================================
-// 5. HELPER: VALIDATE ACTIVITY
+// 5. VALIDATE NOTIFICATION RADIUS
+// ============================================================
+
+const validateNotificationRadius = (radius) => {
+
+    if (
+        typeof radius !== "number" ||
+        !Number.isFinite(radius) ||
+        !Number.isInteger(radius)
+    ) {
+
+        throw new Error(
+            "Notification radius must be a valid integer"
+        );
+    }
+
+    if (
+        radius <= 0 ||
+        radius > MAX_NOTIFICATION_RADIUS
+    ) {
+
+        throw new Error(
+            `Notification radius must be between 1 and ${MAX_NOTIFICATION_RADIUS} metres`
+        );
+    }
+
+    return radius;
+};
+
+
+// ============================================================
+// 6. VALIDATE ACTIVITY
 // ============================================================
 
 const validateActivity = (activity) => {
@@ -78,12 +131,12 @@ const validateActivity = (activity) => {
     if (
         !activity ||
         typeof activity !== "object" ||
+        Array.isArray(activity) ||
         !isValidObjectId(activity._id)
     ) {
 
         throw new Error("Valid activity is required");
     }
-
 
     if (!isNonEmptyString(activity.title)) {
 
@@ -93,7 +146,73 @@ const validateActivity = (activity) => {
 
 
 // ============================================================
-// 6. HELPER: VALIDATE NOTIFICATION
+// 7. VALIDATE ACTIVITY LOCATION
+// ============================================================
+
+const validateActivityLocation = (activity) => {
+
+    if (
+        !activity.location ||
+        activity.location.type !== "Point"
+    ) {
+
+        throw new Error(
+            "Activity location must be a valid GeoJSON Point"
+        );
+    }
+
+    if (
+        !Array.isArray(activity.location.coordinates) ||
+        activity.location.coordinates.length !== 2
+    ) {
+
+        throw new Error(
+            "Activity location must contain longitude and latitude"
+        );
+    }
+
+    const [longitude, latitude] =
+        activity.location.coordinates;
+
+
+    // Validate coordinate types.
+
+    if (
+        typeof longitude !== "number" ||
+        typeof latitude !== "number" ||
+        !Number.isFinite(longitude) ||
+        !Number.isFinite(latitude)
+    ) {
+
+        throw new Error(
+            "Activity coordinates must contain valid numbers"
+        );
+    }
+
+
+    // Validate coordinate ranges.
+
+    if (
+        longitude < -180 ||
+        longitude > 180 ||
+        latitude < -90 ||
+        latitude > 90
+    ) {
+
+        throw new Error(
+            "Invalid activity coordinates"
+        );
+    }
+
+    return {
+        longitude,
+        latitude
+    };
+};
+
+
+// ============================================================
+// 8. VALIDATE NOTIFICATION
 // ============================================================
 
 const validateNotification = (notification) => {
@@ -114,7 +233,9 @@ const validateNotification = (notification) => {
 
     if (!isValidObjectId(notification.recipientId)) {
 
-        throw new Error("Invalid notification recipient");
+        throw new Error(
+            "Invalid notification recipient"
+        );
     }
 
 
@@ -126,19 +247,9 @@ const validateNotification = (notification) => {
         !isValidObjectId(notification.senderId)
     ) {
 
-        throw new Error("Invalid notification sender");
-    }
-
-
-    // Validate optional activity.
-
-    if (
-        notification.activityId !== undefined &&
-        notification.activityId !== null &&
-        !isValidObjectId(notification.activityId)
-    ) {
-
-        throw new Error("Invalid notification activity");
+        throw new Error(
+            "Invalid notification sender"
+        );
     }
 
 
@@ -154,25 +265,65 @@ const validateNotification = (notification) => {
     }
 
 
+    // All notification types currently generated
+    // by this service are activity-related.
+
+    if (!isValidObjectId(notification.activityId)) {
+
+        throw new Error(
+            "Valid notification activity ID is required"
+        );
+    }
+
+
     // Validate notification title.
 
-    if (!isNonEmptyString(notification.title)) {
+    if (
+        !isNonEmptyString(notification.title) ||
+        notification.title.trim().length < 3 ||
+        notification.title.trim().length > 150
+    ) {
 
-        throw new Error("Notification title is required");
+        throw new Error(
+            "Notification title must contain between 3 and 150 characters"
+        );
     }
 
 
     // Validate notification message.
 
-    if (!isNonEmptyString(notification.message)) {
+    if (
+        !isNonEmptyString(notification.message) ||
+        notification.message.trim().length < 3 ||
+        notification.message.trim().length > 500
+    ) {
 
-        throw new Error("Notification message is required");
+        throw new Error(
+            "Notification message must contain between 3 and 500 characters"
+        );
     }
 };
 
 
 // ============================================================
-// 7. HELPER: PREPARE REAL-TIME NOTIFICATION PAYLOAD
+// 9. FORMAT NOTIFICATION MESSAGE
+// ============================================================
+
+const formatNotificationMessage = (message) => {
+
+    const normalizedMessage = message.trim();
+
+    if (normalizedMessage.length <= 500) {
+
+        return normalizedMessage;
+    }
+
+    return normalizedMessage.slice(0, 497) + "...";
+};
+
+
+// ============================================================
+// 10. PREPARE REAL-TIME NOTIFICATION PAYLOAD
 // ============================================================
 
 const prepareNotificationPayload = (notification) => {
@@ -190,10 +341,10 @@ const prepareNotificationPayload = (notification) => {
 
 
     /*
-        Return only fields required by the frontend.
+        Return only the fields required by the frontend.
 
-        Do not expose the entire MongoDB document or
-        unnecessary internal database fields.
+        Never expose user coordinates, passwords,
+        email addresses or internal database fields.
     */
 
     return {
@@ -219,28 +370,24 @@ const prepareNotificationPayload = (notification) => {
 
         message: notification.message,
 
-        isRead: notification.isRead === true,
-
         createdAt: notification.createdAt ?? null
     };
 };
 
 
 // ============================================================
-// 8. HELPER: EMIT REAL-TIME NOTIFICATION
+// 11. EMIT REAL-TIME NOTIFICATION
 // ============================================================
 
 const emitNotificationToUser = (notification) => {
 
     try {
 
-        // Prepare safe notification payload.
-
         const payload =
             prepareNotificationPayload(notification);
 
 
-        // Emit notification to recipient's private room.
+        // Emit only to the recipient's private room.
 
         const emitted = emitToUser(
 
@@ -255,15 +402,12 @@ const emitNotificationToUser = (notification) => {
         if (!emitted) {
 
             console.warn(
-
                 "Real-time notification emission unavailable:",
-
                 payload._id
             );
 
             return false;
         }
-
 
         return true;
 
@@ -271,13 +415,10 @@ const emitNotificationToUser = (notification) => {
     } catch (error) {
 
         /*
-            IMPORTANT:
+            The notification has already been persisted.
 
-            The notification has already been saved.
-
-            A Socket.IO failure must not delete the
-            notification or cause the database operation
-            to be reported as unsuccessful.
+            Socket delivery failure must not cause
+            the database operation to fail.
         */
 
         console.error(
@@ -287,14 +428,13 @@ const emitNotificationToUser = (notification) => {
             error?.name || "UnknownError"
         );
 
-
         return false;
     }
 };
 
 
 // ============================================================
-// 9. HELPER: REQUEST NOTIFICATION SYNCHRONIZATION
+// 12. REQUEST NOTIFICATION SYNCHRONIZATION
 // ============================================================
 
 const requestNotificationSync = (recipientId) => {
@@ -308,11 +448,12 @@ const requestNotificationSync = (recipientId) => {
 
 
         /*
-            The frontend will retrieve the authoritative
-            unread count from the existing REST API.
+            The frontend retrieves authoritative
+            notification data from:
 
-            This avoids duplicating unread-count logic
-            or introducing inconsistent notification state.
+            GET /api/notification
+
+            GET /api/notification/status
         */
 
         return emitToUser(
@@ -325,14 +466,13 @@ const requestNotificationSync = (recipientId) => {
 
                 status: "success",
 
-                message:
-                    "Notification data has changed",
+                message: "Notification data has changed",
 
                 data: {
 
                     refreshNotifications: true,
 
-                    refreshUnreadCount: true
+                    refreshNotificationStatus: true
                 },
 
                 timestamp: new Date().toISOString()
@@ -349,14 +489,13 @@ const requestNotificationSync = (recipientId) => {
             error?.name || "UnknownError"
         );
 
-
         return false;
     }
 };
 
 
 // ============================================================
-// 10. HELPER: DELIVER PERSISTED NOTIFICATIONS
+// 13. DELIVER PERSISTED NOTIFICATIONS
 // ============================================================
 
 const deliverNotifications = (notifications) => {
@@ -403,11 +542,6 @@ const deliverNotifications = (notifications) => {
 
         } catch (error) {
 
-            /*
-                Failure for one recipient must not
-                prevent delivery to other recipients.
-            */
-
             console.error(
 
                 "Notification delivery error:",
@@ -418,10 +552,7 @@ const deliverNotifications = (notifications) => {
     }
 
 
-    /*
-        Request synchronization only once per recipient
-        for the current notification batch.
-    */
+    // Request synchronization once per recipient.
 
     for (const recipientId of recipientIds) {
 
@@ -431,26 +562,23 @@ const deliverNotifications = (notifications) => {
 
 
 // ============================================================
-// 11. HELPER: CREATE SINGLE NOTIFICATION
+// 14. CREATE SINGLE NOTIFICATION
 // ============================================================
 
 const createSingleNotification = async (notification) => {
 
-    // Validate notification before saving.
+    // Validate before database persistence.
 
     validateNotification(notification);
 
 
-    // Save notification in MongoDB.
+    // Save notification.
 
     const createdNotification =
         await NotificationModel.create(notification);
 
 
-    /*
-        Real-time delivery must occur only after
-        successful database persistence.
-    */
+    // Emit only after successful persistence.
 
     deliverNotifications([
         createdNotification
@@ -462,12 +590,10 @@ const createSingleNotification = async (notification) => {
 
 
 // ============================================================
-// 12. HELPER: CREATE NOTIFICATIONS IN BULK
+// 15. CREATE STANDARD NOTIFICATIONS IN BULK
 // ============================================================
 
 const createNotificationsInBulk = async (notifications) => {
-
-    // Validate notification array.
 
     if (!Array.isArray(notifications)) {
 
@@ -476,14 +602,13 @@ const createNotificationsInBulk = async (notifications) => {
         );
     }
 
-
     if (notifications.length === 0) {
 
         return [];
     }
 
 
-    // Validate every notification.
+    // Validate all notifications.
 
     for (const notification of notifications) {
 
@@ -492,11 +617,8 @@ const createNotificationsInBulk = async (notifications) => {
 
 
     /*
-        A transaction ensures that this notification
-        batch is either fully committed or rolled back.
-
-        This avoids emitting notifications for a partially
-        successful bulk insertion.
+        Preserve transactional insertion for standard
+        notification batches, such as activity completion.
     */
 
     let session;
@@ -520,7 +642,7 @@ const createNotificationsInBulk = async (notifications) => {
 
                         ordered: true,
 
-                        session: session
+                        session
                     }
                 );
         });
@@ -536,15 +658,9 @@ const createNotificationsInBulk = async (notifications) => {
 
 
     /*
-        IMPORTANT:
-
-        Socket events must never be emitted inside
-        withTransaction().
+        Never emit inside withTransaction().
 
         MongoDB may retry the transaction callback.
-
-        Emitting inside it could generate duplicate
-        events or expose uncommitted notifications.
     */
 
     deliverNotifications(createdNotifications);
@@ -555,149 +671,393 @@ const createNotificationsInBulk = async (notifications) => {
 
 
 // ============================================================
-// 13. NEARBY ACTIVITY NOTIFICATIONS
+// 16. IDENTIFY NEARBY NOTIFICATION DUPLICATE ERROR
 // ============================================================
 
-const createNearbyActivityNotifications = async ({
+const isNearbyDuplicateError = (error) => {
 
-    activity,
+    if (error?.code !== 11000) {
 
-    creatorId
-
-}) => {
-
-    // ========================================================
-    // VALIDATE ACTIVITY
-    // ========================================================
-
-    validateActivity(activity);
-
-
-    // ========================================================
-    // VALIDATE ACTIVITY LOCATION
-    // ========================================================
-
-    if (!activity.location) {
-
-        throw new Error(
-            "Activity location is required"
-        );
+        return false;
     }
 
 
-    if (activity.location.type !== "Point") {
+    // Identify the specific unique compound index.
 
-        throw new Error(
-            "Activity location must be a GeoJSON Point"
-        );
-    }
+    const keyPattern = error.keyPattern;
 
 
     if (
-
-        !Array.isArray(activity.location.coordinates) ||
-
-        activity.location.coordinates.length !== 2
-
+        keyPattern &&
+        keyPattern.recipientId === 1 &&
+        keyPattern.activityId === 1 &&
+        keyPattern.type === 1
     ) {
 
-        throw new Error(
-
-            "Activity location must contain longitude and latitude"
-        );
+        return true;
     }
 
 
-    const [longitude, latitude] =
-        activity.location.coordinates;
+    return (
+        typeof error.message === "string" &&
+        error.message.includes(
+            "unique_nearby_activity_notification"
+        )
+    );
+};
 
 
-    // Validate coordinate types.
+// ============================================================
+// 17. CREATE NEARBY NOTIFICATIONS SAFELY
+// ============================================================
 
-    if (
+const createNearbyNotificationsInBulk = async (
+    notifications
+) => {
 
-        !Number.isFinite(longitude) ||
-
-        !Number.isFinite(latitude)
-
-    ) {
+    if (!Array.isArray(notifications)) {
 
         throw new Error(
-
-            "Activity coordinates must contain valid numbers"
+            "Notifications must be provided as an array"
         );
     }
 
+    if (notifications.length === 0) {
 
-    // Validate coordinate ranges.
-
-    if (
-
-        longitude < -180 ||
-
-        longitude > 180 ||
-
-        latitude < -90 ||
-
-        latitude > 90
-
-    ) {
-
-        throw new Error(
-            "Invalid activity coordinates"
-        );
+        return [];
     }
 
 
     // ========================================================
-    // VALIDATE CREATOR
+    // VALIDATE AND PREPARE UNIQUE NOTIFICATIONS
     // ========================================================
 
-    if (!isValidObjectId(creatorId)) {
-
-        throw new Error(
-            "Invalid activity creator"
-        );
-    }
+    const uniqueNotifications = new Map();
 
 
-    /*
-        If activity.createdBy is available, verify that
-        the supplied creator matches the actual creator.
-    */
+    for (const notification of notifications) {
 
-    if (activity.createdBy !== undefined) {
-
-        if (!isValidObjectId(activity.createdBy)) {
-
-            throw new Error(
-                "Invalid activity creator"
-            );
-        }
+        validateNotification(notification);
 
 
         if (
-
-            normalizeObjectId(activity.createdBy) !==
-
-            normalizeObjectId(creatorId)
-
+            notification.type !==
+            NOTIFICATION_TYPES.NEARBY_ACTIVITY
         ) {
 
             throw new Error(
-                "Activity creator mismatch"
+                "Only nearby activity notifications are supported"
+            );
+        }
+
+
+        const recipientId =
+            normalizeObjectId(notification.recipientId);
+
+        const activityId =
+            normalizeObjectId(notification.activityId);
+
+
+        const uniqueKey =
+            `${recipientId}:${activityId}:${notification.type}`;
+
+
+        if (!uniqueNotifications.has(uniqueKey)) {
+
+            uniqueNotifications.set(
+                uniqueKey,
+                notification
             );
         }
     }
 
 
+    const preparedNotifications = Array.from(
+        uniqueNotifications.values()
+    );
+
+
+    const createdNotifications = [];
+
+    const failedNotifications = [];
+
+
     // ========================================================
-    // FIND USERS WITHIN 500 METRES
+    // PROCESS NOTIFICATIONS IN BATCHES
     // ========================================================
+
+    for (
+        let index = 0;
+        index < preparedNotifications.length;
+        index += NOTIFICATION_BATCH_SIZE
+    ) {
+
+        const batch = preparedNotifications.slice(
+
+            index,
+
+            index + NOTIFICATION_BATCH_SIZE
+        );
+
+
+        /*
+            Assign a unique ID to each candidate document.
+
+            After the bulk operation, these IDs allow us
+            to identify which notifications were actually
+            inserted by this invocation.
+        */
+
+        const documents = batch.map(notification => {
+
+            return new NotificationModel({
+
+                ...notification,
+
+                _id: new mongoose.Types.ObjectId()
+            });
+        });
+
+
+        // Validate Mongoose documents before bulkWrite.
+
+        await Promise.all(
+
+            documents.map(document => document.validate())
+        );
+
+
+        // ====================================================
+        // PREPARE IDEMPOTENT UPSERT OPERATIONS
+        // ====================================================
+
+        const operations = documents.map(document => {
+
+            return {
+
+                updateOne: {
+
+                    filter: {
+
+                        recipientId: document.recipientId,
+
+                        activityId: document.activityId,
+
+                        type:
+                            NOTIFICATION_TYPES.NEARBY_ACTIVITY
+                    },
+
+                    update: {
+
+                        $setOnInsert: document.toObject()
+                    },
+
+                    upsert: true,
+
+                    setDefaultsOnInsert: false
+                }
+            };
+        });
+
+
+        let bulkError = null;
+
+
+        // ====================================================
+        // EXECUTE UNORDERED BULK UPSERT
+        // ====================================================
+
+        try {
+
+            await NotificationModel.bulkWrite(
+
+                operations,
+
+                {
+
+                    ordered: false
+                }
+            );
+
+
+        } catch (error) {
+
+            bulkError = error;
+        }
+
+
+        // ====================================================
+        // HANDLE CONCURRENT DUPLICATE INSERTIONS
+        // ====================================================
+
+        if (bulkError) {
+
+            const writeErrors = Array.isArray(
+                bulkError.writeErrors
+            )
+                ? bulkError.writeErrors
+                : [];
+
+
+            /*
+                An unordered bulk operation can partially
+                succeed.
+
+                Ignore only duplicate-key errors caused by
+                the nearby notification unique index.
+
+                Other database errors must remain visible.
+            */
+
+            const onlyNearbyDuplicates =
+
+                writeErrors.length > 0 &&
+
+                writeErrors.every(writeError => {
+
+                    const details =
+                        writeError.err || writeError;
+
+                    return isNearbyDuplicateError({
+
+                        code:
+                            details.code ??
+                            writeError.code,
+
+                        keyPattern:
+                            details.keyPattern ??
+                            details.errInfo?.keyPattern,
+
+                        message:
+                            details.errmsg ??
+                            details.message ??
+                            writeError.errmsg ??
+                            writeError.message
+                    });
+                });
+
+
+            const hasWriteConcernError = Boolean(
+
+                bulkError.writeConcernError ||
+
+                bulkError.writeConcernErrors?.length ||
+
+                bulkError.result?.getWriteConcernError?.()
+            );
+
+
+            if (
+                !onlyNearbyDuplicates ||
+                hasWriteConcernError
+            ) {
+
+                failedNotifications.push(bulkError);
+            }
+        }
+
+
+        // ====================================================
+        // RETRIEVE ONLY NEWLY INSERTED NOTIFICATIONS
+        // ====================================================
+
+        const candidateIds = documents.map(
+
+            document => document._id
+        );
+
+
+        const persistedNotifications =
+            await NotificationModel.find({
+
+                _id: {
+
+                    $in: candidateIds
+                }
+
+            })
+                .read("primary")
+                .lean();
+
+
+        // ====================================================
+        // DELIVER ONLY NEWLY PERSISTED NOTIFICATIONS
+        // ====================================================
+
+        if (persistedNotifications.length > 0) {
+
+            createdNotifications.push(
+                ...persistedNotifications
+            );
+
+            deliverNotifications(
+                persistedNotifications
+            );
+        }
+
+
+        /*
+            Stop processing further batches if an
+            unexpected database error has occurred.
+
+            Successfully persisted notifications have
+            already been delivered.
+        */
+
+        if (failedNotifications.length > 0) {
+
+            break;
+        }
+    }
+
+
+    // ========================================================
+    // REPORT UNEXPECTED DATABASE FAILURES
+    // ========================================================
+
+    if (failedNotifications.length > 0) {
+
+        const error = new Error(
+
+            "Nearby notification creation partially failed"
+        );
+
+        error.code = "NEARBY_NOTIFICATION_BATCH_FAILED";
+
+        error.notificationsCreated =
+            createdNotifications.length;
+
+        error.cause = failedNotifications[0];
+
+        throw error;
+    }
+
+
+    return createdNotifications;
+};
+
+
+// ============================================================
+// 18. FIND NEARBY NOTIFICATION RECIPIENTS
+// ============================================================
+
+const findNearbyNotificationRecipients = async ({
+
+    longitude,
+
+    latitude,
+
+    creatorId,
+
+    radius
+
+}) => {
 
     const nearbyUsers = await UserModel.find({
 
-        // Exclude activity creator.
+        // ====================================================
+        // EXCLUDE ACTIVITY CREATOR
+        // ====================================================
 
         _id: {
 
@@ -705,7 +1065,24 @@ const createNearbyActivityNotifications = async ({
         },
 
 
-        // MongoDB geospatial query.
+        // ====================================================
+        // RESPECT USER NOTIFICATION PREFERENCES
+        // ====================================================
+
+        /*
+            Existing users without this preference
+            remain eligible for backward compatibility.
+        */
+
+        "notificationPreferences.nearbyActivities": {
+
+            $ne: false
+        },
+
+
+        // ====================================================
+        // GEOSPATIAL RECIPIENT DISCOVERY
+        // ====================================================
 
         location: {
 
@@ -723,8 +1100,7 @@ const createNearbyActivityNotifications = async ({
                     ]
                 },
 
-                $maxDistance:
-                    NEARBY_NOTIFICATION_RADIUS
+                $maxDistance: radius
             }
         }
 
@@ -733,16 +1109,113 @@ const createNearbyActivityNotifications = async ({
         .lean();
 
 
-    // ========================================================
-    // VALIDATE DATABASE RESULT
-    // ========================================================
-
     if (!Array.isArray(nearbyUsers)) {
 
         throw new Error(
             "Invalid nearby users result"
         );
     }
+
+
+    return nearbyUsers;
+};
+
+
+// ============================================================
+// 19. CREATE NEARBY ACTIVITY NOTIFICATIONS
+// ============================================================
+
+const createNearbyActivityNotifications = async ({
+
+    activity,
+
+    creatorId,
+
+    radius = NEARBY_NOTIFICATION_RADIUS
+
+}) => {
+
+    // ========================================================
+    // VALIDATE ACTIVITY
+    // ========================================================
+
+    validateActivity(activity);
+
+
+    // ========================================================
+    // VALIDATE NOTIFICATION RADIUS
+    // ========================================================
+
+    const notificationRadius =
+        validateNotificationRadius(radius);
+
+
+    // ========================================================
+    // VALIDATE ACTIVITY LOCATION
+    // ========================================================
+
+    const {
+
+        longitude,
+
+        latitude
+
+    } = validateActivityLocation(activity);
+
+
+    // ========================================================
+    // VALIDATE ACTIVITY CREATOR
+    // ========================================================
+
+    if (!isValidObjectId(creatorId)) {
+
+        throw new Error(
+            "Invalid activity creator"
+        );
+    }
+
+
+    const normalizedCreatorId =
+        normalizeObjectId(creatorId);
+
+
+    if (activity.createdBy !== undefined) {
+
+        if (!isValidObjectId(activity.createdBy)) {
+
+            throw new Error(
+                "Invalid activity creator"
+            );
+        }
+
+
+        if (
+            normalizeObjectId(activity.createdBy) !==
+            normalizedCreatorId
+        ) {
+
+            throw new Error(
+                "Activity creator mismatch"
+            );
+        }
+    }
+
+
+    // ========================================================
+    // FIND ELIGIBLE NEARBY USERS
+    // ========================================================
+
+    const nearbyUsers =
+        await findNearbyNotificationRecipients({
+
+            longitude,
+
+            latitude,
+
+            creatorId: normalizedCreatorId,
+
+            radius: notificationRadius
+        });
 
 
     // ========================================================
@@ -755,22 +1228,36 @@ const createNearbyActivityNotifications = async ({
 
             notificationsCreated: 0,
 
-            nearbyUsersFound: 0
+            nearbyUsersFound: 0,
+
+            duplicatesSkipped: 0,
+
+            notificationRadius
         };
     }
+
+
+    // ========================================================
+    // PREPARE NOTIFICATION MESSAGE
+    // ========================================================
+
+    const message = formatNotificationMessage(
+
+        `"${activity.title}" is happening near you. Discover the activity and join before registration closes.`
+    );
 
 
     // ========================================================
     // PREPARE NOTIFICATION DOCUMENTS
     // ========================================================
 
-    const notifications = nearbyUsers.map((user) => {
+    const notifications = nearbyUsers.map(user => {
 
         return {
 
             recipientId: user._id,
 
-            senderId: creatorId,
+            senderId: normalizedCreatorId,
 
             activityId: activity._id,
 
@@ -779,8 +1266,7 @@ const createNearbyActivityNotifications = async ({
 
             title: "New activity nearby",
 
-            message:
-                `"${activity.title}" is happening near you.`
+            message
         };
     });
 
@@ -790,13 +1276,13 @@ const createNearbyActivityNotifications = async ({
     // ========================================================
 
     const createdNotifications =
-        await createNotificationsInBulk(
+        await createNearbyNotificationsInBulk(
             notifications
         );
 
 
     // ========================================================
-    // RETURN EXISTING RESPONSE STRUCTURE
+    // RETURN NOTIFICATION SUMMARY
     // ========================================================
 
     return {
@@ -805,13 +1291,20 @@ const createNearbyActivityNotifications = async ({
             createdNotifications.length,
 
         nearbyUsersFound:
-            nearbyUsers.length
+            nearbyUsers.length,
+
+        duplicatesSkipped:
+
+            nearbyUsers.length -
+            createdNotifications.length,
+
+        notificationRadius
     };
 };
 
 
 // ============================================================
-// 14. ACTIVITY JOINED NOTIFICATION
+// 20. CREATE ACTIVITY JOINED NOTIFICATION
 // ============================================================
 
 const createActivityJoinedNotification = async ({
@@ -842,11 +1335,8 @@ const createActivityJoinedNotification = async ({
     // ========================================================
 
     if (
-
         !joiningUser ||
-
         !isValidObjectId(joiningUser._id)
-
     ) {
 
         throw new Error(
@@ -868,11 +1358,8 @@ const createActivityJoinedNotification = async ({
     // ========================================================
 
     if (
-
         normalizeObjectId(activity.createdBy) ===
-
         normalizeObjectId(joiningUser._id)
-
     ) {
 
         return {
@@ -902,8 +1389,10 @@ const createActivityJoinedNotification = async ({
 
         title: "New participant joined",
 
-        message:
+        message: formatNotificationMessage(
+
             `${joiningUser.name} joined your activity "${activity.title}".`
+        )
     };
 
 
@@ -917,10 +1406,6 @@ const createActivityJoinedNotification = async ({
         );
 
 
-    // ========================================================
-    // RETURN EXISTING RESPONSE STRUCTURE
-    // ========================================================
-
     return {
 
         notificationCreated: true,
@@ -931,7 +1416,7 @@ const createActivityJoinedNotification = async ({
 
 
 // ============================================================
-// 15. ACTIVITY COMPLETED NOTIFICATIONS
+// 21. CREATE ACTIVITY COMPLETED NOTIFICATIONS
 // ============================================================
 
 const createActivityCompletedNotifications = async ({
@@ -958,7 +1443,7 @@ const createActivityCompletedNotifications = async ({
 
 
     // ========================================================
-    // VALIDATE PARTICIPANTS ARRAY
+    // VALIDATE PARTICIPANTS
     // ========================================================
 
     if (!Array.isArray(participants)) {
@@ -980,7 +1465,7 @@ const createActivityCompletedNotifications = async ({
 
 
     // ========================================================
-    // EXTRACT UNIQUE PARTICIPANT USER IDS
+    // EXTRACT UNIQUE PARTICIPANT IDS
     // ========================================================
 
     const participantIds = new Set();
@@ -1005,13 +1490,9 @@ const createActivityCompletedNotifications = async ({
         */
 
         if (
-
             participant &&
-
             typeof participant === "object" &&
-
             participant.userId !== undefined
-
         ) {
 
             participantId = participant.userId;
@@ -1022,12 +1503,9 @@ const createActivityCompletedNotifications = async ({
         }
 
 
-        // Validate participant ID.
-
         if (!isValidObjectId(participantId)) {
 
             throw new Error(
-
                 "Invalid participant user ID"
             );
         }
@@ -1045,7 +1523,7 @@ const createActivityCompletedNotifications = async ({
         }
 
 
-        // Set automatically removes duplicate IDs.
+        // Prevent duplicate recipients.
 
         participantIds.add(
             normalizedParticipantId
@@ -1067,11 +1545,21 @@ const createActivityCompletedNotifications = async ({
 
 
     // ========================================================
+    // PREPARE NOTIFICATION MESSAGE
+    // ========================================================
+
+    const message = formatNotificationMessage(
+
+        `The activity "${activity.title}" has been completed.`
+    );
+
+
+    // ========================================================
     // PREPARE NOTIFICATION DOCUMENTS
     // ========================================================
 
     const notifications =
-        Array.from(participantIds).map((participantId) => {
+        Array.from(participantIds).map(participantId => {
 
             return {
 
@@ -1086,8 +1574,7 @@ const createActivityCompletedNotifications = async ({
 
                 title: "Activity completed",
 
-                message:
-                    `The activity "${activity.title}" has been completed.`
+                message
             };
         });
 
@@ -1102,10 +1589,6 @@ const createActivityCompletedNotifications = async ({
         );
 
 
-    // ========================================================
-    // RETURN EXISTING RESPONSE STRUCTURE
-    // ========================================================
-
     return {
 
         notificationsCreated:
@@ -1114,7 +1597,8 @@ const createActivityCompletedNotifications = async ({
 };
 
 
-// 16. EXPORT NOTIFICATION SERVICE FUNCTIONS
+// ============================================================
+// 22. EXPORT NOTIFICATION SERVICE FUNCTIONS
 // ============================================================
 
 module.exports = {

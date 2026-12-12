@@ -2,6 +2,20 @@
 
 const mongoose = require("mongoose");
 
+const NOTIFICATION_TYPES = Object.freeze({
+    NEARBY_ACTIVITY: "NEARBY_ACTIVITY",
+    ACTIVITY_JOINED: "ACTIVITY_JOINED",
+    ACTIVITY_COMPLETED: "ACTIVITY_COMPLETED",
+    REWARD_EARNED: "REWARD_EARNED",
+    REWARD_REDEEMED: "REWARD_REDEEMED",
+    GENERAL: "GENERAL"
+});
+
+const ACTIVITY_NOTIFICATION_TYPES = new Set([
+    NOTIFICATION_TYPES.NEARBY_ACTIVITY,
+    NOTIFICATION_TYPES.ACTIVITY_JOINED,
+    NOTIFICATION_TYPES.ACTIVITY_COMPLETED
+]);
 
 const notificationSchemaRules = {
     recipientId: {
@@ -48,14 +62,9 @@ const notificationSchemaRules = {
     type: {
         type: String,
         enum: {
-            values: [
-                "NEARBY_ACTIVITY",
-                "ACTIVITY_JOINED",
-                "ACTIVITY_COMPLETED",
-                "REWARD_EARNED",
-                "REWARD_REDEEMED",
-                "GENERAL"
-            ],
+            values: Object.values(
+                NOTIFICATION_TYPES
+            ),
             message: "Invalid notification type"
         },
         required: [true, "Notification type is required"],
@@ -104,9 +113,13 @@ const notificationSchema = new mongoose.Schema(
 */
 
 notificationSchema.index({
-    recipientId: 1,
-    createdAt: -1
-});
+        recipientId: 1,
+        createdAt: -1
+    },{
+
+        name: "recipientId_1_createdAt_-1"
+    }
+);
 
 /*
     Used for unread notification queries.
@@ -117,10 +130,12 @@ notificationSchema.index({
 */
 
 notificationSchema.index({
-    recipientId: 1,
-    isRead: 1,
-    createdAt: -1
-});
+        activityId: 1,
+        createdAt: -1
+    },
+    {
+        name: "activityId_1_createdAt_-1"
+    });
 
 
 /*
@@ -129,9 +144,17 @@ notificationSchema.index({
 */
 
 notificationSchema.index({
-    activityId: 1,
-    createdAt: -1
-});
+        recipientId: 1,
+        activityId: 1,
+        type: 1
+    },
+    {
+        unique: true,
+        name: "unique_nearby_activity_notification",
+        partialFilterExpression: {
+            type: NOTIFICATION_TYPES.NEARBY_ACTIVITY
+        }
+    });
 
 const notificationModel = mongoose.model(
     "Notification",

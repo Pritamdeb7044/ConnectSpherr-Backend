@@ -2,6 +2,7 @@ const UserModel = require("../Models/UserModel")
 const ActivityModel = require("../Models/ActivityModel");
 const ParticipationModel = require("../Models/ParticipationModel");
 const PointTransactionModel = require("../Models/PointTransactionModel");
+const NotificationService = require("../Services/NotificationService");
 const {getJoinedParticipantCount} = require("../Services/ParticipationService");
 
 const mongoose = require("mongoose");
@@ -275,22 +276,65 @@ async function createActivityHandler(req, res){
             creatorParticipation = participationResult[0];
         })
 
+        // ============================================================
         // 18. CREATE NEARBY ACTIVITY NOTIFICATIONS
-        // IMPORTANT:
-        // This happens AFTER the transaction commits.
-        //
-        // If the transaction fails, this code is never reached.
+        // ============================================================
+
+        /*
+            IMPORTANT:
+
+            This operation executes only after the activity
+            creation transaction has successfully committed.
+
+            Notification failure must not invalidate an
+            already-created activity.
+        */
+
         try {
-            await NotificationService.createNearbyActivityNotifications({
-                activity: newActivity,
-                creatorId: req.user._id
+
+            const notificationResult = await NotificationService
+                .createNearbyActivityNotifications({
+
+                    activity: newActivity,
+
+                    creatorId: req.user._id
+                });
+
+
+            // Log notification generation summary.
+
+            console.info("Nearby activity notifications:", {
+
+                activityId: newActivity._id.toString(),
+
+                ...notificationResult
             });
 
-        }catch(notificationError){
 
-            // Notification failure should NOT make the
-            // successfully-created activity look like it failed.
-            console.error("Nearby activity notification error:",notificationError);
+        } catch (notificationError) {
+
+            /*
+                Activity and creator participation
+                are already committed.
+
+                Do not return an activity creation failure
+                because notification generation failed.
+            */
+
+            console.error("Nearby activity notification error:", {
+
+                activityId: newActivity._id.toString(),
+
+                code:
+                    notificationError.code ||
+                    "NOTIFICATION_FAILED",
+
+                message:
+                    notificationError.message,
+
+                notificationsCreated:
+                    notificationError.notificationsCreated ?? null
+            });
         }
 
         return res.status(201).json({
@@ -2383,7 +2427,13 @@ async function cancelActivityHandler(req, res){
         // Always close the session
         // --------------------------------------------------
 
-        await session.endSession();
+        if (session) {
+            try {
+                await session.endSession();
+            } catch (sessionError) {
+                console.error("Create activity session cleanup error:",sessionError.message);
+            }
+        }
     }
 }
 
@@ -3263,9 +3313,13 @@ async function completeActivityHandler(req, res) {
         // =========================================================
         // End MongoDB session
         // =========================================================
-
         if (session) {
-            await session.endSession();
+            try {
+                await session.endSession();
+            } catch (sessionError) {
+                console.error("Create activity session cleanup error:",sessionError.message
+                );
+            }
         }
     }
 }
